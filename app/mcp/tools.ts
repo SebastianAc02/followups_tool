@@ -91,6 +91,9 @@ import {
   type MarcarGrupoInput,
   type MarcarGrupoResultado,
   marcarDescarte,
+  desenlazarNotion,
+  type DesenlazarNotionInput,
+  type DesenlazarNotionResultado,
   cuentasParaTandas,
   toquesParaActividadCanal,
   marcarTareaBloqueante,
@@ -392,9 +395,11 @@ export type PipelineOutput = {
 // el modulo entero de next/server); es la misma decision de "no fabricar un import raro"
 // que ya se ve en otros pares route+core del repo. La QUERY no se duplica (pipelineParaEndpoint
 // es la unica fuente), solo la composicion de las ~10 lineas que arman cada fila.
+// Los leads con descarte vigente no salen (2026-11-26), igual que en la pantalla de Pipeline. hoy()
+// del request y no la fecha real: con el reloj de demo, la congelada vence el mismo dia en las dos.
 export function pipeline(input: PipelineInput = {}): PipelineOutput {
   const idOrganizacion = resolverOrganizacion(input.idOrganizacion);
-  const filas = pipelineParaEndpoint(idOrganizacion);
+  const filas = pipelineParaEndpoint(idOrganizacion, { sinDescartesEnLead: hoy() });
 
   const empresas: PipelineDeal[] = filas.map((f) => {
     const usuarios = f.usuariosEfectivos ?? 0;
@@ -458,7 +463,7 @@ export type EmbudoInput = { idOrganizacion?: number; owner?: string };
 
 export function embudoTool(input: EmbudoInput) {
   const idOrganizacion = resolverOrganizacion(input.idOrganizacion);
-  const conteos = embudoPipeline(idOrganizacion, input.owner ? { owner: input.owner } : undefined);
+  const conteos = embudoPipeline(idOrganizacion, { owner: input.owner, hoy: hoy() });
   const porEtapa = conteos
     .filter((c) => c.estado !== CLAVE_SIN_ETAPA)
     .map((c) => ({ etapa: c.estado, total: c.total, usuarios: c.usuarios }))
@@ -628,6 +633,12 @@ export function marcarGrupoTool(input: MarcarGrupoInput, idOrganizacion: number)
 // si el descarte esta vigente: una congelada con fecha pasada vuelve sola y la respuesta lo dice.
 export function marcarDescarteTool(input: MarcarDescarteInput, idOrganizacion: number): MarcarDescarteResultado {
   return marcarDescarte(input, idOrganizacion);
+}
+
+// Suelta el notion_page_id de una cuenta cuya ficha ya no existe. Devuelve la empresa releida y el
+// page id que tenia; si no tenia ninguno, el dominio lanza en vez de reportar exito.
+export function desenlazarNotionTool(input: DesenlazarNotionInput, idOrganizacion: number): DesenlazarNotionResultado {
+  return desenlazarNotion(input, idOrganizacion);
 }
 
 export function marcarCanalTool(input: MarcarCanalInput, idOrganizacion: number): MarcarCanalResultado {

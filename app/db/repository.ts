@@ -328,6 +328,33 @@ const EMPRESA_VIVA = isNull(empresa.operaBajoId);
 // solas (el EXISTS se vuelve true), sin backfill manual.
 const EN_PIPELINE = sql`(${empresa.notionPageId} IS NOT NULL OR EXISTS (SELECT 1 FROM ${toque} WHERE ${toque.idEmpresa} = ${empresa.idEmpresa}))`;
 
+// Un lead descartado no es pipeline (2026-11-26). El 24-nov se descartaron 38 cuentas en lead por
+// no_califica (GCP-ENTERPRISE Google LLC, universidades, carriers) y seguian saliendo en la
+// columna Lead porque EN_PIPELINE solo mira notion_page_id y toques, y varias conservan el page id
+// de una ficha ya borrada. Este predicado las saca.
+//
+// ALCANCE SOLO ETAPA LEAD, a proposito. Medido en produccion el 2026-11-26 antes de escribirlo: el
+// mismo filtro sin limite de etapa ocultaba 11 cuentas fuera de lead (9 on_hold, 1
+// contacto_iniciado, 1 oportunidad). Una cuenta descartada en on_hold sigue siendo un hold que la
+// campana de reactivacion lee, y una oportunidad que dijo que no es una perdida que el embudo
+// tiene que contar. Quitarlas cambiaria numeros del tablero sin que nadie lo pidiera.
+//
+// Mismo criterio de vigencia que clasificarDescarteDeFila, en SQL para que corra sobre la lista
+// entera: cualquier motivo escrito cuenta como descarte, la congelada solo mientras hoy <
+// fecha_retorno, y ya_es_cliente NUNCA oculta (un cliente no se esconde del pipeline). `hoy`
+// entra por parametro por la misma razon que en cuentasParaTandas: el reloj de demo.
+function fueraDelPipelinePorDescarte(hoy: string) {
+  // coalesce: sin el, una cuenta con estado_notion NULL y motivo escrito daria NULL, y NOT NULL
+  // tambien es NULL, asi que el WHERE la botaria de la banda sin etapa sin que nadie lo pidiera.
+  return sql`(coalesce(${empresa.estadoNotion}, '') = 'lead'
+    AND ${empresa.motivoDescarte} IS NOT NULL
+    AND ${empresa.motivoDescarte} <> 'ya_es_cliente'
+    AND NOT (${empresa.motivoDescarte} = ${MOTIVO_DESCARTE_CON_RETORNO} AND ${empresa.fechaRetorno} IS NOT NULL AND ${hoy} >= ${empresa.fechaRetorno}))`;
+}
+function sinDescartesEnLead(hoy: string) {
+  return sql`NOT ${fueraDelPipelinePorDescarte(hoy)}`;
+}
+
 export function colaDelDia(hoy: string, owner: string | undefined, idOrganizacion: number) {
   const condiciones = [
     eq(empresa.organizacionActivaId, idOrganizacion),
@@ -2128,6 +2155,85 @@ export function marcarDescarte(input: MarcarDescarteInput, idOrganizacion: numbe
       idEmpresa: parsed.idEmpresa,
       clasificacion: clasificarDescarteDeFila(leerFilaDescarte(tx, parsed.idEmpresa, idOrganizacion), hoy),
     };
+  });
+}
+
+// --- desenlazar Notion (soltar un notion_page_id que ya no apunta a nada) -------------------
+//
+// 2026-11-26. Cuando la ficha de Notion se borra, el page id se queda en la empresa y la mantiene
+// en el pipeline (EN_PIPELINE lo cuenta como trabajo real). El 24-nov quedaron asi 38 leads
+// descartados; GCP-ENTERPRISE Google LLC (9990000145) es el caso que lo hizo visible. Hasta hoy la
+// unica forma de soltarlo era un UPDATE por docker exec.
+//
+// Solo pone notion_page_id en NULL. No borra la empresa, no toca el descarte ni la etapa, y no
+// escribe Notion (regla 24 del brain: la herramienta no escribe Notion). El valor viejo queda dos
+// veces: en auditoria_campo por el trigger empresa_auditoria_campo (cubre notion_page_id desde la
+// 0015) y en sync_cambios con el motivo y quien, que el trigger no puede saber.
+const desenlazarNotionSchema = z.object({
+  idEmpresa: z.string().min(1),
+  motivo: z.string().trim().min(1),
+  quien: z.string().trim().min(1),
+});
+export type DesenlazarNotionInput = z.input<typeof desenlazarNotionSchema>;
+
+export type DesenlazarNotionResultado = {
+  idEmpresa: string;
+  nombre: string;
+  notionPageId: string | null;
+  notionPageIdAnterior: string;
+  estadoNotion: string | null;
+  motivoDescarte: string | null;
+};
+
+export function desenlazarNotion(input: DesenlazarNotionInput, idOrganizacion: number): DesenlazarNotionResultado {
+  const parsed = desenlazarNotionSchema.parse(input);
+  const instante = new Date();
+
+  const leer = (lector: typeof db | Tx) =>
+    lector
+      .select({
+        idEmpresa: empresa.idEmpresa,
+        nombre: empresa.nombreOficial,
+        notionPageId: empresa.notionPageId,
+        estadoNotion: empresa.estadoNotion,
+        motivoDescarte: empresa.motivoDescarte,
+      })
+      .from(empresa)
+      .where(and(eq(empresa.idEmpresa, parsed.idEmpresa), eq(empresa.organizacionActivaId, idOrganizacion)))
+      .get();
+
+  return db.transaction((tx) => {
+    const antes = leer(tx);
+    if (!antes) throw new Error(`desenlazar_notion: la empresa ${parsed.idEmpresa} no existe o no esta activa en la organizacion ${idOrganizacion}`);
+    // Falla explicito en vez de devolver exito: desenlazar algo que no estaba enlazado casi siempre
+    // es un id equivocado, y un "listo" ahi esconde que la cuenta que se queria soltar sigue enlazada.
+    if (antes.notionPageId == null) {
+      throw new Error(`desenlazar_notion: la empresa ${parsed.idEmpresa} (${antes.nombre}) no tiene notion_page_id. No hay nada que desenlazar.`);
+    }
+
+    tx.update(empresa)
+      .set({ notionPageId: null, updatedAt: sql`datetime('now')` })
+      .where(eq(empresa.idEmpresa, parsed.idEmpresa))
+      .run();
+
+    tx.insert(syncCambios)
+      .values({
+        fecha: instante.toISOString(),
+        corrida: 'desenlazar_notion',
+        fuente: 'mcp',
+        entidad: 'empresa',
+        idRegistro: parsed.idEmpresa,
+        accion: 'update',
+        detalle: `notion_page_id: ${antes.notionPageId} -> NULL | motivo ${parsed.motivo} | lo hizo ${parsed.quien}`,
+      })
+      .run();
+
+    // Relectura desde la base, no desde el input.
+    const despues = leer(tx)!;
+    if (despues.notionPageId !== null) {
+      throw new Error('desenlazar_notion: la relectura todavia trae notion_page_id. Se revirtio.');
+    }
+    return { ...despues, notionPageIdAnterior: antes.notionPageId };
   });
 }
 
@@ -10827,12 +10933,17 @@ export function actualizarEstadoNotion(
 // Cardinalidad verificada contra isps.db real: empresa_usuarios.id_empresa es su PK
 // (1898 filas, 1898 id_empresa distintos) -> relacion 1:1 con empresa, un LEFT JOIN
 // simple no infla el count(*) de empresas.
+//
+// `hoy` (2026-11-26): decide si una congelada sigue fuera. Los leads con descarte vigente no se
+// cuentan (sinDescartesEnLead). Default la fecha real de Bogota; las pantallas pasan el reloj de
+// demo para que el conteo y el panel de la banda usen el mismo dia.
 export function embudoPipeline(
   idOrganizacion: number,
-  filtros?: { owner?: string; idCampana?: string },
+  filtros?: { owner?: string; idCampana?: string; hoy?: string },
 ): ConteoEtapa[] {
   const estadoExpr = sql<string>`coalesce(${empresa.estadoNotion}, ${CLAVE_SIN_ETAPA})`;
-  const condiciones = [eq(empresa.organizacionActivaId, idOrganizacion), EMPRESA_VIVA, EN_PIPELINE];
+  const hoy = filtros?.hoy ?? fechaBogotaISO(new Date());
+  const condiciones = [eq(empresa.organizacionActivaId, idOrganizacion), EMPRESA_VIVA, EN_PIPELINE, sinDescartesEnLead(hoy)];
   if (filtros?.owner) {
     condiciones.push(eq(empresa.owner, filtros.owner));
   }
@@ -10906,15 +11017,18 @@ export type EmpresaEnEtapa = {
 // banda/tarjeta de resultado). Mismos filtros que embudoPipeline, scoped a organizacion.
 // CLAVE_SIN_ETAPA pide las empresas con estado_notion NULL (fuera de las bandas, no del
 // embudo en si).
+// Excluye los leads con descarte vigente, igual que embudoPipeline: la banda y su panel cuentan lo
+// mismo.
 export function empresasDeEtapa(
   estado: string,
   idOrganizacion: number,
-  filtros?: { owner?: string; idCampana?: string },
+  filtros?: { owner?: string; idCampana?: string; hoy?: string },
 ): EmpresaEnEtapa[] {
   const condiciones = [
     eq(empresa.organizacionActivaId, idOrganizacion),
     estado === CLAVE_SIN_ETAPA ? isNull(empresa.estadoNotion) : eq(empresa.estadoNotion, estado),
     EN_PIPELINE,
+    sinDescartesEnLead(filtros?.hoy ?? fechaBogotaISO(new Date())),
   ];
   if (filtros?.owner) {
     condiciones.push(eq(empresa.owner, filtros.owner));
@@ -11339,7 +11453,13 @@ export type FilaPipelineMrr = {
   nombrePlan: string | null;
 };
 
-export function pipelineParaEndpoint(idOrganizacion: number): FilaPipelineMrr[] {
+// opciones.sinDescartesEnLead (2026-11-26): con la fecha de hoy, saca los leads con descarte vigente,
+// igual que embudoPipeline. Opt-in y no default: esta misma query alimenta el endpoint REST del panel
+// y deal_historia, que tienen que seguir encontrando una cuenta descartada. Solo la tool `pipeline`
+// del MCP lo pide, para que liste lo mismo que muestra la pantalla.
+export function pipelineParaEndpoint(idOrganizacion: number, opciones?: { sinDescartesEnLead?: string }): FilaPipelineMrr[] {
+  const condiciones = [eq(empresa.organizacionActivaId, idOrganizacion), EMPRESA_VIVA, EN_PIPELINE];
+  if (opciones?.sinDescartesEnLead) condiciones.push(sinDescartesEnLead(opciones.sinDescartesEnLead));
   return db
     .select({
       idEmpresa: empresa.idEmpresa,
@@ -11354,7 +11474,7 @@ export function pipelineParaEndpoint(idOrganizacion: number): FilaPipelineMrr[] 
     .from(empresa)
     .leftJoin(empresaUsuarios, eq(empresaUsuarios.idEmpresa, empresa.idEmpresa))
     .leftJoin(plan, eq(plan.id, empresa.idPlan))
-    .where(and(eq(empresa.organizacionActivaId, idOrganizacion), EMPRESA_VIVA, EN_PIPELINE))
+    .where(and(...condiciones))
     .orderBy(asc(empresa.nombreOficial))
     .all();
 }

@@ -34,6 +34,7 @@ import {
   marcarAliadoTool,
   marcarGrupoTool,
   marcarDescarteTool,
+  desenlazarNotionTool,
   marcarCanalTool,
   marcarTareaBloqueanteTool,
   marcarFuenteLeadTool,
@@ -137,6 +138,7 @@ export const TOOLS_ESCRITURA = [
   'lanzar_campana',
   'marcar_aliado',
   'marcar_canal',
+  'desenlazar_notion',
   'marcar_descarte',
   'marcar_fuente_lead',
   'marcar_grupo',
@@ -727,6 +729,28 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
     },
     async (input) => {
       const r = marcarDescarteTool(input as Parameters<typeof marcarDescarteTool>[0], idOrganizacion);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    'desenlazar_notion',
+    {
+      description:
+        'Suelta el notion_page_id de una cuenta (lo pone en NULL) cuando su ficha de Notion ya no existe. ' +
+        'Un page id colgando mantiene la cuenta en el pipeline aunque nadie la trabaje. NO borra la empresa, ' +
+        'NO toca el descarte ni la etapa y NO escribe Notion. El page id viejo queda en auditoria_campo y en ' +
+        'sync_cambios con el motivo y quien. Falla si la cuenta no tiene notion_page_id. Devuelve la empresa ' +
+        'releida (idEmpresa, nombre, notionPageId, estadoNotion, motivoDescarte) y notionPageIdAnterior. ' +
+        'Envuelve desenlazarNotion() del dominio.',
+      inputSchema: {
+        idEmpresa: z.string().min(1).describe('empresa.id_empresa'),
+        motivo: z.string().trim().min(1).describe('Por que se suelta, en prosa: "ficha borrada en Notion el 24-nov". OBLIGATORIO'),
+        quien: z.string().trim().min(1).describe('Quien lo pidio, con nombre. OBLIGATORIO'),
+      },
+    },
+    async (input) => {
+      const r = desenlazarNotionTool(input, idOrganizacion);
       return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
     },
   );
@@ -1641,7 +1665,10 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
       description:
         'Cuantas cuentas hay en cada etapa del pipeline, con sus usuarios. Devuelve tambien ' +
         'sinEtapa: cuentas que existen en la base pero no estan en el embudo (estado_notion null), ' +
-        'que NO aparecen en `pipeline`. Empieza por aca al cuadrar contra Notion.',
+        'que NO aparecen en `pipeline`. Empieza por aca al cuadrar contra Notion. ' +
+        'Los leads con descarte VIGENTE (motivo_descarte escrito; la congelada solo hasta su fechaRetorno) ' +
+        'NO se cuentan en lead, salvo ya_es_cliente, que nunca se oculta. En las demas etapas el descarte no ' +
+        'saca a nadie: un on_hold descartado sigue contando.',
       inputSchema: {
         idOrganizacion: z.number().int().positive().optional().describe('Default: 1 (Onepay)'),
         owner: z.string().optional().describe('Filtra a la cartera de una persona, tal como se escribe en el pipeline'),
@@ -2141,7 +2168,10 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
     {
       description:
         'Lista de deals del pipeline con sus cifras: etapa, deal size (usuarios), probabilidad de cierre, ' +
-        'plan, %digital y revenue estimado. Mismo dato que expone GET /api/panel/pipeline.',
+        'plan, %digital y revenue estimado. Los leads con descarte VIGENTE no aparecen (motivo_descarte ' +
+        'escrito; la congelada solo hasta su fechaRetorno), salvo ya_es_cliente, que nunca se oculta: es la ' +
+        'misma lista que muestra la pantalla de Pipeline. En las demas etapas el descarte no saca a nadie. ' +
+        'GET /api/panel/pipeline y deal_historia SI siguen trayendo los leads descartados.',
       inputSchema: {
         idOrganizacion: z.number().int().positive().optional().describe('Default: 1 (Onepay)'),
       },
