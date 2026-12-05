@@ -899,8 +899,14 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
         'una cadencia: hasta ahora el único camino que creaba contactos era el campo kdm de registrar_toque, que solo ' +
         'acepta nombre y teléfono. Sin un contacto con email, la inscripción nace bloqueada y lanzar_campana responde ' +
         '"empresas sin destinatario utilizable". ' +
+        'QUÉ EXIGE: email o teléfono (o los dos). Si no trae ninguno de los dos, se acepta SOLO con nombre Y apellido ' +
+        '(el caso de representantes legales y suplentes sacados del RUES/DIAN, conocidos por nombre y cédula pero sin ' +
+        'número); sin email, sin teléfono y sin nombre completo se rechaza. Un contacto así no recibe cadencia hasta ' +
+        'que se le ponga email con actualizar_contacto. ' +
         'ANTIDUPE: antes de insertar busca en esa empresa por email (exacto, sin distinguir mayúsculas) y por teléfono ' +
-        '(últimos 10 dígitos, así +57/57/guiones no engañan). Si encuentra, NO crea: devuelve el existente con su ' +
+        '(últimos 10 dígitos, así +57/57/guiones no engañan). Cuando no trae email ni teléfono, busca por nombre ' +
+        'completo (nombre + apellido sin tildes, sin mayúsculas y sin importar el orden de las palabras, porque el RUES ' +
+        'escribe a veces APELLIDOS NOMBRES). Si encuentra, NO crea: devuelve el existente con su ' +
         'idContacto para que le completes lo que le falta con actualizar_contacto. forzar:true lo salta, solo cuando ' +
         'de verdad son dos personas. ' +
         'es_principal ES EXCLUSIVO por empresa (índice único uq_contacto_principal en la base): si marcas esPrincipal ' +
@@ -911,8 +917,12 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
         'quién sería hoy y por qué, y una advertencia explícita si no es el que acabas de crear.',
       inputSchema: {
         idEmpresa: z.string().min(1).describe('empresa.id_empresa. Tiene que existir y ser de esta organización, o falla'),
-        nombre: z.string().min(1).optional().describe('Nombre de pila. Sin él, el copy con [nombre] sale con el hueco vacío'),
-        apellido: z.string().min(1).optional(),
+        nombre: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Nombre de pila. Sin él, el copy con [nombre] sale con el hueco vacío. Obligatorio, junto con apellido, si no viene email ni teléfono'),
+        apellido: z.string().min(1).optional().describe('Obligatorio, junto con nombre, si no viene email ni teléfono'),
         cargo: z
           .string()
           .min(1)
@@ -928,7 +938,10 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
           .optional()
           .describe('Key decision maker. GANA sobre esPrincipal al resolver a quién se le manda la cadencia'),
         fuente: z.string().min(1).optional().describe("De dónde salió el dato. Default 'mcp'"),
-        forzar: z.boolean().optional().describe('Crea aunque ya haya un contacto con ese email o teléfono en la empresa'),
+        forzar: z
+          .boolean()
+          .optional()
+          .describe('Crea aunque ya haya un contacto con ese email o teléfono (o, sin ninguno de los dos, con ese nombre completo) en la empresa'),
       },
     },
     async (input) => {

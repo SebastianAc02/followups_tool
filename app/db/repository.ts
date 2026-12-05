@@ -4229,6 +4229,33 @@ function contactosQueChocan(
   });
 }
 
+// Clave de nombre completo para el antidupe del contacto que llega SIN email ni telefono
+// (2026-12-05: representantes legales y suplentes sacados del RUES/DIAN, que se conocen por
+// nombre y cedula pero no tienen numero). Sin tildes, sin mayusculas y sin orden de palabras,
+// porque el RUES escribe a veces "APELLIDOS NOMBRES": "PÉREZ GÓMEZ ANA MARÍA" y "Ana María
+// Pérez Gómez" dan la misma clave. nombre y apellido se concatenan antes de partir en
+// palabras, asi que un contacto viejo con todo metido en `nombre` tambien choca.
+function claveNombreCompleto(nombre: string | null | undefined, apellido: string | null | undefined): string {
+  return `${nombre ?? ''} ${apellido ?? ''}`
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .split(/[^a-z0-9ñ]+/)
+    .filter((p) => p.length > 0)
+    .sort()
+    .join(' ');
+}
+
+function contactosQueChocanPorNombre(
+  existentes: ContactoEscrito[],
+  nombre: string | undefined,
+  apellido: string | undefined,
+): ContactoEscrito[] {
+  const buscada = claveNombreCompleto(nombre, apellido);
+  if (buscada === '') return [];
+  return existentes.filter((c) => claveNombreCompleto(c.nombre, c.apellido) === buscada);
+}
+
 // es_principal es EXCLUSIVO por empresa y no por convencion: isps.db tiene el indice unico
 // parcial `uq_contacto_principal ON contacto(id_empresa) WHERE es_principal = 1` (verificado en
 // produccion el 2026-07-28). Dos principales es un estado que la base no deja existir, asi que
@@ -4267,12 +4294,16 @@ const crearContactoSchema = z
     forzar: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
-    if (!data.email && !data.telefono) {
+    // Sin email ni telefono se acepta SOLO con nombre y apellido (2026-12-05): el representante
+    // legal o el suplente que sale del RUES/DIAN se conoce por nombre y cedula y no tiene
+    // numero. Con nombre completo hay con que compararse (antidupe por nombre), con medio
+    // nombre no.
+    if (!data.email && !data.telefono && !(data.nombre && data.apellido)) {
       ctx.addIssue({
         code: 'custom',
         message:
-          'crear_contacto exige email o telefono (o los dos). Un contacto sin ninguno de los dos no puede recibir ' +
-          'nada por cadencia y ademas no tiene con que compararse contra los que ya existen.',
+          'crear_contacto exige email o telefono, o si no trae ninguno de los dos, nombre Y apellido. Un contacto ' +
+          'sin email, sin telefono y sin nombre completo no tiene con que compararse contra los que ya existen.',
       });
     }
   });
@@ -4301,13 +4332,19 @@ export function crearContacto(input: CrearContactoInput, idOrganizacion: number)
     empresaDeLaOrganizacion(tx, parsed.idEmpresa, idOrganizacion);
 
     const existentes = contactosDeEmpresa(parsed.idEmpresa, tx);
-    const choques = contactosQueChocan(existentes, parsed.email, parsed.telefono);
+    // Con email o telefono el antidupe es por esos dos, como siempre. Sin ninguno, el unico dato
+    // que identifica a la persona es el nombre completo, y se compara por ese.
+    const porNombre = !parsed.email && !parsed.telefono;
+    const choques = porNombre
+      ? contactosQueChocanPorNombre(existentes, parsed.nombre, parsed.apellido)
+      : contactosQueChocan(existentes, parsed.email, parsed.telefono);
     if (choques.length > 0 && !parsed.forzar) {
       return {
         creado: false as const,
         motivo: 'duplicado_probable' as const,
         mensaje:
-          `No se creó: ${parsed.idEmpresa} ya tiene ${choques.length} contacto(s) con ese mismo email o teléfono ` +
+          `No se creó: ${parsed.idEmpresa} ya tiene ${choques.length} contacto(s) con ` +
+          `${porNombre ? 'ese mismo nombre completo (sin tildes, mayúsculas ni orden de palabras)' : 'ese mismo email o teléfono'} ` +
           `(${choques.map((c) => `#${c.idContacto} ${c.nombre ?? 'sin nombre'} ${c.email ?? 'sin email'} ${c.telefono ?? 'sin teléfono'}`).join('; ')}). ` +
           'Complétale los campos que le faltan con actualizar_contacto usando ese idContacto, o repite con forzar:true ' +
           'si de verdad son dos personas distintas.',

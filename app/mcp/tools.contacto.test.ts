@@ -105,10 +105,89 @@ test('crear_contacto sin email avisa que la empresa SIGUE sin destinatario', () 
   assert.ok(r.advertencias.some((a) => a.includes('SIN destinatario')), r.advertencias.join(' | '));
 });
 
-test('crear_contacto exige email o telefono: sin ninguno de los dos es error de entrada, no una fila inutil', () => {
+test('crear_contacto sin email, sin telefono y sin nada mas es error de entrada y no escribe', () => {
   seedEmpresa('ct-4');
-  assert.throws(() => crearContactoTool({ idEmpresa: 'ct-4', nombre: 'Sin datos' }, ORG), /email o telefono/i);
+  assert.throws(() => crearContactoTool({ idEmpresa: 'ct-4' }, ORG), /email o telefono/i);
   assert.equal(contarContactos('ct-4'), 0);
+});
+
+test('crear_contacto con solo nombre (sin apellido) y sin email ni telefono falla y no escribe', () => {
+  seedEmpresa('ct-4b');
+  assert.throws(() => crearContactoTool({ idEmpresa: 'ct-4b', nombre: 'Sin datos' }, ORG), /nombre Y apellido/);
+  assert.throws(() => crearContactoTool({ idEmpresa: 'ct-4b', apellido: 'Solo Apellido' }, ORG), /nombre Y apellido/);
+  assert.equal(contarContactos('ct-4b'), 0);
+});
+
+// 2026-12-05: representantes legales y suplentes del RUES/DIAN, conocidos por nombre y cedula
+// pero sin numero.
+test('crear_contacto con solo nombre + apellido crea la fila, releida, sin email ni telefono', () => {
+  seedEmpresa('ct-rues-1');
+  const r = crearContactoTool(
+    { idEmpresa: 'ct-rues-1', nombre: 'Ana María', apellido: 'Pérez Gómez', cargo: 'Representante Legal', fuente: 'rues' },
+    ORG,
+  );
+  assert.equal(r.creado, true);
+  if (!r.creado) return;
+  const fila = filaContacto(r.contacto.idContacto);
+  assert.ok(fila);
+  assert.equal(fila!.nombre, 'Ana María');
+  assert.equal(fila!.apellido, 'Pérez Gómez');
+  assert.equal(fila!.email, null);
+  assert.equal(fila!.telefono, null);
+  assert.equal(fila!.fuente, 'rues');
+  assert.equal(r.contacto.apellido, 'Pérez Gómez');
+  // Sin email la empresa sigue sin destinatario, y se dice.
+  assert.equal(r.destinatarioDeLaCadencia, null);
+  assert.ok(r.advertencias.some((a) => a.includes('SIN destinatario')));
+});
+
+test('crear_contacto sin email ni telefono: antidupe por nombre completo con orden invertido y tildes devuelve el existente', () => {
+  seedEmpresa('ct-rues-2');
+  const a = crearContactoTool({ idEmpresa: 'ct-rues-2', nombre: 'Ana María', apellido: 'Pérez Gómez' }, ORG);
+  assert.equal(a.creado, true);
+  if (!a.creado) return;
+
+  // Como lo escribe el RUES: APELLIDOS NOMBRES, en mayusculas y sin tildes.
+  const b = crearContactoTool({ idEmpresa: 'ct-rues-2', nombre: 'PEREZ GOMEZ', apellido: 'ANA MARIA' }, ORG);
+  assert.equal(b.creado, false);
+  if (b.creado) return;
+  assert.equal(b.motivo, 'duplicado_probable');
+  assert.equal(b.candidatos.length, 1);
+  assert.equal(b.candidatos[0].idContacto, a.contacto.idContacto);
+  assert.match(b.mensaje, /nombre completo/);
+  assert.equal(contarContactos('ct-rues-2'), 1);
+
+  // Otra persona en la misma empresa (el suplente) si entra.
+  const c = crearContactoTool({ idEmpresa: 'ct-rues-2', nombre: 'Luis', apellido: 'Pérez Gómez' }, ORG);
+  assert.equal(c.creado, true);
+  assert.equal(contarContactos('ct-rues-2'), 2);
+});
+
+test('crear_contacto: el antidupe por nombre tambien choca con un contacto viejo que tiene todo en `nombre`', () => {
+  seedEmpresa('ct-rues-3');
+  const viejo = crearContactoTool({ idEmpresa: 'ct-rues-3', nombre: 'José Ramírez', telefono: '3001112233' }, ORG);
+  assert.equal(viejo.creado, true);
+  const r = crearContactoTool({ idEmpresa: 'ct-rues-3', nombre: 'JOSE', apellido: 'RAMIREZ' }, ORG);
+  assert.equal(r.creado, false);
+  assert.equal(contarContactos('ct-rues-3'), 1);
+});
+
+test('crear_contacto: forzar:true salta el antidupe por nombre y escribe la segunda fila', () => {
+  seedEmpresa('ct-rues-4');
+  const a = crearContactoTool({ idEmpresa: 'ct-rues-4', nombre: 'Ana María', apellido: 'Pérez Gómez' }, ORG);
+  assert.equal(a.creado, true);
+  const b = crearContactoTool({ idEmpresa: 'ct-rues-4', nombre: 'PEREZ GOMEZ', apellido: 'ANA MARIA', forzar: true }, ORG);
+  assert.equal(b.creado, true);
+  if (!b.creado) return;
+  assert.ok(filaContacto(b.contacto.idContacto));
+  assert.equal(contarContactos('ct-rues-4'), 2);
+});
+
+test('crear_contacto: el antidupe por nombre no mira contactos de OTRA empresa', () => {
+  seedEmpresa('ct-rues-5a');
+  seedEmpresa('ct-rues-5b');
+  assert.equal(crearContactoTool({ idEmpresa: 'ct-rues-5a', nombre: 'Ana', apellido: 'Pérez' }, ORG).creado, true);
+  assert.equal(crearContactoTool({ idEmpresa: 'ct-rues-5b', nombre: 'Ana', apellido: 'Pérez' }, ORG).creado, true);
 });
 
 test('crear_contacto rechaza un email invalido antes de tocar la base', () => {
