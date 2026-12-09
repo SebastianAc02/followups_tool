@@ -69,6 +69,8 @@ import {
   lanzarCampanaTool,
   crearCadenciaTool,
   enviarWhatsappDirectoTool,
+  archivarChatWhatsappTool,
+  estadoMensajesWhatsappTool,
   enviarCorreoDirectoTool,
   trackingCorreoTool,
   type SesionLanzamiento,
@@ -113,6 +115,7 @@ export const TOOLS_LECTURA = [
   'embudo',
   'envios_programados',
   'estado_cadencia',
+  'estado_mensajes_whatsapp',
   'panel_metricas',
   'pipeline',
   'plan_vs_ejecutado',
@@ -123,6 +126,7 @@ export const TOOLS_LECTURA = [
 
 export const TOOLS_ESCRITURA = [
   'actualizar_contacto',
+  'archivar_chat_whatsapp',
   'actualizar_empresa',
   'aplazar_seguimiento',
   'cambiar_cadencia',
@@ -1551,6 +1555,47 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
     },
   );
 
+  // Hermana de enviar_whatsapp_directo: mismo camino (Evolution, línea propia del owner), pero
+  // en vez de mandar, archiva o desarchiva el chat. Escribe en WhatsApp, no en la base. Nota de
+  // diseño larga en tools.ts.
+  server.registerTool(
+    'archivar_chat_whatsapp',
+    {
+      description:
+        'Archiva (o desarchiva con archivar:false) en WhatsApp el chat con UN número, por la línea activa de quien ' +
+        'llama (o por la instancia que se le pase, si es propia). Mismo camino que enviar_whatsapp_directo ' +
+        '(Evolution). WhatsApp archiva referenciando el último mensaje del chat, así que primero lo busca en ' +
+        'Evolution (por el teléfono y por su alias @lid); si la línea no tiene ningún mensaje con ese número, falla ' +
+        'sin tocar nada. No escribe toque, mensaje_whatsapp ni Notion. Devuelve lo que Evolution confirmó: el ' +
+        'chatId que aceptó WhatsApp, el último mensaje usado como referencia y la respuesta cruda. Evolution 2.3.7 ' +
+        'no guarda el estado archivado ni lo puede releer después, y su campo archived vale true siempre: la ' +
+        'operación real es la que dice "operacion". Si Evolution dice que la instancia no existe, la línea queda ' +
+        'marcada caída.',
+      inputSchema: {
+        telefono: z.string().min(1).describe('Número del chat, con indicativo de país. Se limpia a solo dígitos'),
+        archivar: z.boolean().optional().describe('true o ausente = archiva. false = desarchiva'),
+        instancia: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'referencia_proveedor de la línea (ej. wa-573105182997). Si no viene, se resuelve la línea ACTIVA del ' +
+              'owner que llama. Si viene, tiene que ser una línea DE ESE owner o falla',
+          ),
+      },
+    },
+    async (input) => {
+      if (!sesion || !sesion.owner.trim() || !sesion.idUsuario.trim()) {
+        throw new Error(
+          'archivar_chat_whatsapp: esta sesión no trae usuario ni owner (el server standalone por token no los tiene). ' +
+            'Solo funciona desde el MCP autenticado por OAuth.',
+        );
+      }
+      const r = await archivarChatWhatsappTool(input as Parameters<typeof archivarChatWhatsappTool>[0], sesion);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
   // El equivalente de enviar_whatsapp_directo para correo: UN correo suelto a UNA cuenta, YA,
   // sin crear una cadencia/campaña a mano. A diferencia de WhatsApp, correo SÍ deja fila real de
   // tracking (paso_inscripcion mínimo, de un solo uso) porque el pixel de apertura necesita ese
@@ -2216,6 +2261,39 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
     async ({ nombre, telefono, dominio, nit }) => {
       const resultado = buscarEmpresaTool({ nombre, telefono, dominio, nit });
       return { content: [{ type: 'text', text: JSON.stringify(resultado, null, 2) }] };
+    },
+  );
+
+  // LECTURA contra Evolution, no contra isps.db: para medir una tanda de WhatsApp (entregado,
+  // leído, respondió). Necesita la sesión solo para saber cuál es la línea propia; el server
+  // standalone por token no la tiene y ahí falla explícito. Nota de diseño en tools.ts.
+  server.registerTool(
+    'estado_mensajes_whatsapp',
+    {
+      description:
+        'Mide una tanda de WhatsApp enviada por la línea propia de quien llama. Por cada mensaje devuelve: ' +
+        'entregado (con hora), leído (con hora) y si el número respondió después del envío (hora, tipo y texto de ' +
+        'la primera respuesta). Dos modos, uno por llamada: proveedorMensajeIds (los que devuelve ' +
+        'enviar_whatsapp_directo) o telefonos + desde (todos los salientes a esos números en la ventana). Sale de ' +
+        'Evolution (findMessages y findStatusMessage), no escribe nada. Las horas de entrega y lectura son ' +
+        'derivadas del id del acuse en Evolution, que no guarda fecha propia; la de envío y la de respuesta son las ' +
+        'de WhatsApp. leido.si=false es "no hay acuse READ", no "no lo leyó". Máximo 100 por llamada.',
+      inputSchema: {
+        proveedorMensajeIds: z.array(z.string().min(1)).max(100).optional().describe('key.id de WhatsApp de cada mensaje enviado'),
+        telefonos: z.array(z.string().min(1)).max(100).optional().describe('Números con indicativo de país. Se limpian a dígitos. Requiere desde'),
+        desde: z.string().min(1).optional().describe('ISO con zona (ej. 2026-12-09T14:49:00-05:00). Obligatorio con telefonos'),
+        hasta: z.string().min(1).optional().describe('ISO con zona. Default: ahora. Solo acota los envíos; la respuesta se busca hasta ahora'),
+        instancia: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('referencia_proveedor de la línea. Si no viene, la línea ACTIVA del owner que llama. Si viene, tiene que ser suya'),
+      },
+    },
+    async (input) => {
+      const sesionLectura = { owner: opts.owner ?? '', idUsuario: opts.idUsuario ?? '' };
+      const r = await estadoMensajesWhatsappTool(input as Parameters<typeof estadoMensajesWhatsappTool>[0], sesionLectura);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
     },
   );
 
