@@ -392,3 +392,184 @@ export function parsearAcuseLectura(payload: unknown): AcuseLectura | null {
   if (!mensajeId) return null;
   return { proveedorMensajeId: mensajeId, tipo: 'visto', referenciaProveedor: asString(p.instance) ?? '' };
 }
+
+// ── Chat: leer mensajes, leer acuses y archivar (MCP, 2026-12-09) ─────────────────
+// Tres llamadas REST de Evolution que el MCP necesitaba y no tenia: archivar_chat_whatsapp
+// y estado_mensajes_whatsapp (app/mcp/tools.ts). Todo lo de abajo esta leido contra el
+// codigo de la version DESPLEGADA, no contra la documentacion generica: GET / del Evolution
+// del VPS responde version "2.3.7" (verificado 2026-12-09), y el codigo es el del tag 2.3.7
+// de EvolutionAPI/evolution-api:
+//   - POST /chat/findMessages/{instancia}: el override de BaileysStartupService.fetchMessages
+//     filtra key.id, key.fromMe y (key.remoteJid OR key.remoteJidAlt), mas messageTimestamp
+//     {gte,lte} SOLO si vienen los dos. Ordena por messageTimestamp DESC. `offset` es el
+//     TAMANO de pagina (no un salto) y `page` la pagina. Responde
+//     {messages:{total,pages,currentPage,records}}, cada record con id (cuid interno), key,
+//     messageType, message, messageTimestamp (unix segundos) y MessageUpdate:[{status}].
+//     DOS TRAMPAS del filtro que este codigo esquiva a proposito:
+//       1. key.fromMe se aplica por truthiness: fromMe:false NO filtra nada. Lo entrante se
+//          separa aca, en memoria, nunca se le pide a Evolution.
+//       2. el OR de remoteJid/remoteJidAlt mete un {} por cada lado que no venga, y un {} en
+//          un OR de Prisma matchea TODO. Por eso cuando se filtra por chat se mandan SIEMPRE
+//          los dos lados, aunque sean el mismo jid.
+//   - POST /chat/findStatusMessage/{instancia}: devuelve las filas crudas de MessageUpdate
+//     (id cuid, keyId, remoteJid, fromMe, status). MessageUpdate NO tiene columna de fecha
+//     (prisma/postgresql-schema.prisma, y verificado en vivo el 2026-07-28 en la rama
+//     feat/mcp-estado-entrega-whatsapp). La hora sale del propio id: Prisma genera cuid v1,
+//     que lleva los milisegundos de creacion en base36 en los caracteres 1 a 8. Ver
+//     fechaDeCuid.
+//   - POST /chat/archiveChat/{instancia}: body {lastMessage:{key:{id,remoteJid,fromMe},
+//     messageTimestamp}, archive} o {chat, archive} (archiveChatSchema). Llama a
+//     client.chatModify({archive, lastMessages:[lastMessage]}, jid) y responde 201
+//     {chatId, archived:true}. OJO: `archived` es la constante true AUNQUE archive sea false
+//     (whatsapp.baileys.service.ts, archiveChat) -- no dice en que estado quedo el chat. Y
+//     Evolution no guarda el estado archivado en ningun lado (el modelo Chat no tiene esa
+//     columna), asi que no existe una relectura posterior: lo unico verificable es que
+//     WhatsApp acepto el chatModify para ESE chatId con ESE ultimo mensaje.
+//     Se manda lastMessage explicito y no {chat}: con {chat}, Evolution busca el ultimo
+//     mensaje con `where: {key: {remoteJid}}` sobre una columna JSON, que no es el filtro de
+//     path que usa el resto de su codigo, y no hay forma de saber desde aca que mensaje uso.
+
+export type ClaveMensajeEvolution = {
+  id: string;
+  remoteJid: string;
+  remoteJidAlt: string | null;
+  fromMe: boolean;
+};
+
+export type MensajeEvolution = {
+  idInterno: string;
+  key: ClaveMensajeEvolution;
+  messageTimestamp: number;
+  messageType: string | null;
+  texto: string | null;
+};
+
+export type AcuseEvolution = {
+  idInterno: string;
+  status: string;
+  // Derivada del cuid de la fila (fechaDeCuid): cuando Evolution REGISTRO el acuse, no un
+  // campo que WhatsApp mande. null si el id no tiene forma de cuid v1.
+  registradoEn: string | null;
+};
+
+// cuid v1: 'c' + timestamp en ms en base36 (8 caracteres) + contador + huella + azar.
+// Verificado contra un par real (Message.id 'cms50if2r1qgmqr4x912xb6ne' con messageTimestamp
+// 1785264705): 'ms50if2r' en base36 = 1785264705747 ms, el mismo segundo.
+export function fechaDeCuid(id: string): string | null {
+  if (!/^c[0-9a-z]{24}$/.test(id)) return null;
+  const ms = parseInt(id.slice(1, 9), 36);
+  // Ventana de cordura: entre 2020 y 2100. Fuera de ahi no es un cuid v1 de verdad.
+  if (!Number.isFinite(ms) || ms < 1_577_836_800_000 || ms > 4_102_444_800_000) return null;
+  return new Date(ms).toISOString();
+}
+
+type FindMessagesRespuesta = {
+  messages?: { total?: number; pages?: number; currentPage?: number; records?: unknown[] };
+};
+
+function mapearMensaje(r: unknown): MensajeEvolution | null {
+  const rec = asRecord(r);
+  const key = rec ? asRecord(rec.key) : null;
+  if (!rec || !key) return null;
+  const id = asString(key.id);
+  const remoteJid = asString(key.remoteJid);
+  const idInterno = asString(rec.id);
+  const ts = rec.messageTimestamp;
+  if (!id || !remoteJid || !idInterno || typeof ts !== 'number' || typeof key.fromMe !== 'boolean') return null;
+  return {
+    idInterno,
+    key: { id, remoteJid, remoteJidAlt: asString(key.remoteJidAlt), fromMe: key.fromMe },
+    messageTimestamp: ts,
+    messageType: asString(rec.messageType),
+    texto: extraerTexto(asRecord(rec.message)),
+  };
+}
+
+export type FiltroMensajesEvolution = {
+  id?: string;
+  // Filtra por chat: matchea key.remoteJid O key.remoteJidAlt contra CUALQUIERA de estos
+  // dos (ver trampa 2 arriba). Pasar el telefono@s.whatsapp.net y, si se conoce, el @lid.
+  jids?: [string, string];
+  soloSalientes?: boolean;
+  desde?: string; // ISO
+  hasta?: string; // ISO
+};
+
+export async function buscarMensajesEvolution(
+  instancia: string,
+  filtro: FiltroMensajesEvolution,
+  opts: { porPagina?: number; maxPaginas?: number } = {},
+): Promise<{ mensajes: MensajeEvolution[]; truncado: boolean }> {
+  const apiKey = credencial();
+  const porPagina = opts.porPagina ?? 50;
+  const maxPaginas = opts.maxPaginas ?? 10;
+  const key: Record<string, unknown> = {};
+  if (filtro.id) key.id = filtro.id;
+  if (filtro.soloSalientes) key.fromMe = true;
+  if (filtro.jids) {
+    key.remoteJid = filtro.jids[0];
+    key.remoteJidAlt = filtro.jids[1];
+  }
+  const where: Record<string, unknown> = { key };
+  if (filtro.desde || filtro.hasta) {
+    if (!filtro.desde || !filtro.hasta) throw new Error('buscarMensajesEvolution: el rango de fechas necesita desde Y hasta (Evolution ignora uno solo)');
+    where.messageTimestamp = { gte: filtro.desde, lte: filtro.hasta };
+  }
+
+  const mensajes: MensajeEvolution[] = [];
+  let pagina = 1;
+  let paginas = 1;
+  do {
+    const data = await llamarEvolution<FindMessagesRespuesta>(`/chat/findMessages/${instancia}`, apiKey, {
+      method: 'POST',
+      body: JSON.stringify({ where, offset: porPagina, page: pagina }),
+    });
+    paginas = data.messages?.pages ?? 1;
+    for (const r of data.messages?.records ?? []) {
+      const m = mapearMensaje(r);
+      if (m) mensajes.push(m);
+    }
+    pagina += 1;
+  } while (pagina <= paginas && pagina <= maxPaginas);
+
+  return { mensajes, truncado: paginas > maxPaginas };
+}
+
+export async function acusesMensajeEvolution(instancia: string, proveedorMensajeId: string): Promise<AcuseEvolution[]> {
+  const apiKey = credencial();
+  const data = await llamarEvolution<unknown[]>(`/chat/findStatusMessage/${instancia}`, apiKey, {
+    method: 'POST',
+    body: JSON.stringify({ where: { id: proveedorMensajeId }, offset: 100, page: 1 }),
+  });
+  const acuses: AcuseEvolution[] = [];
+  for (const r of Array.isArray(data) ? data : []) {
+    const rec = asRecord(r);
+    const idInterno = rec ? asString(rec.id) : null;
+    const status = rec ? asString(rec.status) : null;
+    if (!idInterno || !status) continue;
+    acuses.push({ idInterno, status, registradoEn: fechaDeCuid(idInterno) });
+  }
+  return acuses;
+}
+
+type ArchivarRespuesta = { chatId?: string; archived?: boolean };
+
+export async function archivarChatEvolution(
+  instancia: string,
+  ultimo: MensajeEvolution,
+  archivar: boolean,
+): Promise<{ chatId: string; respuestaCruda: ArchivarRespuesta }> {
+  const apiKey = credencial();
+  const data = await llamarEvolution<ArchivarRespuesta>(`/chat/archiveChat/${instancia}`, apiKey, {
+    method: 'POST',
+    body: JSON.stringify({
+      lastMessage: {
+        key: { id: ultimo.key.id, remoteJid: ultimo.key.remoteJid, fromMe: ultimo.key.fromMe },
+        messageTimestamp: ultimo.messageTimestamp,
+      },
+      archive: archivar,
+    }),
+  });
+  if (!data.chatId) throw new Error(`Evolution no devolvio chatId al archivar por ${instancia}: ${JSON.stringify(data)}`);
+  return { chatId: data.chatId, respuestaCruda: data };
+}

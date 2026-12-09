@@ -2330,6 +2330,449 @@ export async function enviarWhatsappDirectoTool(
   };
 }
 
+// --- Línea propia de WhatsApp (compartido por archivar_chat_whatsapp y estado_mensajes_whatsapp)
+//
+// Misma regla que enviar_whatsapp_directo, escrita una vez: sin instancia, la línea ACTIVA del
+// owner de la sesión; con instancia, tiene que ser una línea DE ESE usuario o falla. Nunca la
+// de otra persona ni la de pool. enviar_whatsapp_directo conserva su copia inline (y sus
+// mensajes, que sus tests leen tal cual).
+function resolverLineaPropiaWhatsapp(
+  nombreTool: string,
+  sesion: SesionLanzamiento,
+  instanciaInput: string | undefined,
+): { instancia: string; idLinea: number } {
+  if (!sesion.owner.trim() || !sesion.idUsuario.trim()) {
+    throw new Error(
+      `${nombreTool}: esta sesión no trae usuario ni owner (el server standalone por token no los tiene). ` +
+        'Solo funciona desde el MCP autenticado por OAuth, donde la sesión dice de quién es la línea.',
+    );
+  }
+  const lineas = lineasWhatsappDeUsuario(sesion.idUsuario);
+  const instancia = instanciaInput?.trim();
+  if (instancia) {
+    const propia = lineas.find((l) => l.referenciaProveedor === instancia);
+    if (!propia) {
+      throw new Error(
+        `${nombreTool}: '${instancia}' no es una línea de ${sesion.owner}. Pasá una instancia propia ` +
+          '(la que devuelve /conectores) o dejá el campo vacío para que se resuelva sola.',
+      );
+    }
+    return { instancia, idLinea: propia.id };
+  }
+  const activa = lineas.find((l) => l.estado === 'activa' && l.referenciaProveedor);
+  if (!activa?.referenciaProveedor) {
+    throw new Error(
+      `${nombreTool}: ${sesion.owner} no tiene una línea de WhatsApp activa (linea_whatsapp.estado='activa'). ` +
+        'Conectala en /conectores.',
+    );
+  }
+  return { instancia: activa.referenciaProveedor, idLinea: activa.id };
+}
+
+function jidDeTelefono(telefono: string): string {
+  return `${telefono}@s.whatsapp.net`;
+}
+
+// --- archivar_chat_whatsapp (ESCRITURA, 2026-12-09) ------------------------------------
+//
+// Archiva (o desarchiva) en WhatsApp el chat con UN número, por la línea propia de quien
+// llama. Escribe en WhatsApp, no en la base: no toca toque, mensaje_whatsapp ni Notion.
+//
+// WhatsApp archiva un chat referenciando su ÚLTIMO mensaje (app-state patch de Baileys), así
+// que el orden es: (1) buscar en Evolution el mensaje más reciente de ese chat, por
+// remoteJid O remoteJidAlt (un chat migrado a @lid guarda el teléfono en el alt); (2)
+// archivar con esa key. Sin ningún mensaje en esa instancia no hay chat que archivar, y la
+// tool falla explícito en vez de mandar una key inventada.
+//
+// Qué se puede releer y qué no (código de Evolution 2.3.7, ver adapters/evolution.ts):
+// Evolution no guarda el estado archivado en ningún lado, y su respuesta trae archived:true
+// constante incluso al desarchivar. Lo verificable es que WhatsApp aceptó el chatModify para
+// ese chatId con ese último mensaje: eso es lo que se devuelve, junto con la respuesta cruda.
+// La tool NO dice "quedó archivado" con un campo inventado: devuelve la operación pedida y la
+// confirmación real del proveedor, y deja dicho que no hay relectura posterior posible.
+export type ArchivarChatWhatsappInput = {
+  telefono: string;
+  archivar?: boolean;
+  instancia?: string;
+};
+
+export type ArchivarChatWhatsappResultado = {
+  telefono: string;
+  instancia: string;
+  owner: string;
+  operacion: 'archivar' | 'desarchivar';
+  chatIdConfirmado: string;
+  ultimoMensaje: {
+    proveedorMensajeId: string;
+    remoteJid: string;
+    remoteJidAlt: string | null;
+    fromMe: boolean;
+    enviadoEn: string;
+  };
+  respuestaEvolution: unknown;
+  ejecutadoEn: string;
+  nota: string;
+};
+
+export type ArchivarChatWhatsappDeps = {
+  ultimoMensaje: (instancia: string, telefono: string, idLinea: number) => Promise<MensajeEvolutionMcp | null>;
+  archivar: (
+    instancia: string,
+    ultimo: MensajeEvolutionMcp,
+    archivar: boolean,
+    idLinea: number,
+  ) => Promise<{ chatId: string; respuestaCruda: unknown }>;
+};
+
+// Forma local (idéntica a MensajeEvolution del adaptador) para no importar el adaptador en
+// estático: el resto de este archivo no arrastra Evolution solo por importarse.
+export type MensajeEvolutionMcp = {
+  idInterno: string;
+  key: { id: string; remoteJid: string; remoteJidAlt: string | null; fromMe: boolean };
+  messageTimestamp: number;
+  messageType: string | null;
+  texto: string | null;
+};
+
+export type AcuseEvolutionMcp = { idInterno: string; status: string; registradoEn: string | null };
+
+async function conCaidaSiNoExiste<T>(idLinea: number, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    const { marcarCaidaSiNoExiste } = await import('../conectores/recuperacion-linea');
+    marcarCaidaSiNoExiste(idLinea, e);
+    throw e;
+  }
+}
+
+const DEPS_ARCHIVAR_CHAT_WHATSAPP_DEFAULT: ArchivarChatWhatsappDeps = {
+  ultimoMensaje: async (instancia, telefono, idLinea) => {
+    const { buscarMensajesEvolution } = await import('../adapters/evolution');
+    const jid = jidDeTelefono(telefono);
+    const r = await conCaidaSiNoExiste(idLinea, () =>
+      buscarMensajesEvolution(instancia, { jids: [jid, jid] }, { porPagina: 1, maxPaginas: 1 }),
+    );
+    return r.mensajes[0] ?? null;
+  },
+  archivar: async (instancia, ultimo, archivar, idLinea) => {
+    const { archivarChatEvolution } = await import('../adapters/evolution');
+    return conCaidaSiNoExiste(idLinea, () => archivarChatEvolution(instancia, ultimo, archivar));
+  },
+};
+
+export async function archivarChatWhatsappTool(
+  input: ArchivarChatWhatsappInput,
+  sesion: SesionLanzamiento,
+  deps: ArchivarChatWhatsappDeps = DEPS_ARCHIVAR_CHAT_WHATSAPP_DEFAULT,
+): Promise<ArchivarChatWhatsappResultado> {
+  const { instancia, idLinea } = resolverLineaPropiaWhatsapp('archivar_chat_whatsapp', sesion, input.instancia);
+  const telefono = input.telefono.replace(/\D/g, '');
+  if (!telefono) throw new Error('archivar_chat_whatsapp: telefono vacío después de quitar todo lo que no es dígito');
+  const archivar = input.archivar ?? true;
+
+  const ultimo = await deps.ultimoMensaje(instancia, telefono, idLinea);
+  if (!ultimo) {
+    throw new Error(
+      `archivar_chat_whatsapp: la línea ${instancia} no tiene ningún mensaje con ${telefono}. WhatsApp archiva un chat ` +
+        'referenciando su último mensaje, así que sin mensajes no hay chat que archivar. No se mandó nada.',
+    );
+  }
+
+  const ejecutadoEn = new Date().toISOString();
+  const { chatId, respuestaCruda } = await deps.archivar(instancia, ultimo, archivar, idLinea);
+
+  console.log(
+    `[mcp] archivar_chat_whatsapp owner=${sesion.owner} instancia=${instancia} telefono=${telefono} ` +
+      `archivar=${archivar} chatId=${chatId} ultimoMensaje=${ultimo.key.id} en=${ejecutadoEn}`,
+  );
+
+  return {
+    telefono,
+    instancia,
+    owner: sesion.owner,
+    operacion: archivar ? 'archivar' : 'desarchivar',
+    chatIdConfirmado: chatId,
+    ultimoMensaje: {
+      proveedorMensajeId: ultimo.key.id,
+      remoteJid: ultimo.key.remoteJid,
+      remoteJidAlt: ultimo.key.remoteJidAlt,
+      fromMe: ultimo.key.fromMe,
+      enviadoEn: new Date(ultimo.messageTimestamp * 1000).toISOString(),
+    },
+    respuestaEvolution: respuestaCruda,
+    ejecutadoEn,
+    nota:
+      'chatIdConfirmado es lo que Evolution devolvió después de que WhatsApp aceptó el cambio. Evolution 2.3.7 no ' +
+      'guarda el estado archivado y su campo "archived" vale true siempre, también al desarchivar: no existe una ' +
+      'relectura posterior del estado. La confirmación visible es el chat en el teléfono de la línea.',
+  };
+}
+
+// --- estado_mensajes_whatsapp (LECTURA, 2026-12-09) ------------------------------------
+//
+// Para medir una tanda de WhatsApp: por cada mensaje (o por cada teléfono desde una fecha),
+// si se entregó, si se leyó y si el número respondió después, con hora. Todo sale de
+// Evolution (findMessages + findStatusMessage); no escribe nada, ni siquiera marca la línea
+// caída si la instancia no existe (eso es escritura y esta tool es de lectura).
+//
+// LAS HORAS DE ENTREGA Y LECTURA SON DERIVADAS, y la tool lo dice: MessageUpdate no tiene
+// columna de fecha. La hora sale del cuid de la fila del acuse (fechaDeCuid en el adaptador),
+// que es el instante en que Evolution lo registró. La hora de envío y la de la respuesta sí son
+// el messageTimestamp de WhatsApp.
+//
+// Lo que NO se traduce: la ausencia de READ no es "no lo leyó" (el contacto puede tener los
+// recibos de lectura apagados). leido.si=false significa "no hay acuse READ", y así se nombra.
+export type EstadoMensajesWhatsappInput = {
+  proveedorMensajeIds?: string[];
+  telefonos?: string[];
+  desde?: string;
+  hasta?: string;
+  instancia?: string;
+};
+
+type MarcaHora = { si: boolean; hora: string | null };
+
+export type EnvioEstado = {
+  proveedorMensajeId: string;
+  remoteJid: string;
+  remoteJidAlt: string | null;
+  enviadoEn: string;
+  texto: string | null;
+  acuses: { status: string; registradoEn: string | null }[];
+  entregado: MarcaHora & { porLectura: boolean };
+  leido: MarcaHora;
+};
+
+export type ItemEstadoMensajes = {
+  consulta: string;
+  telefono: string | null;
+  encontrado: boolean;
+  envios: EnvioEstado[];
+  respuesta: { si: boolean; hora: string | null; texto: string | null; messageType: string | null; proveedorMensajeId: string | null };
+  truncado: boolean;
+};
+
+export type EstadoMensajesWhatsappResultado = {
+  instancia: string;
+  owner: string;
+  modo: 'ids' | 'telefonos';
+  desde: string | null;
+  hasta: string | null;
+  resumen: { consultados: number; encontrados: number; entregados: number; leidos: number; respondieron: number };
+  items: ItemEstadoMensajes[];
+  nota: string;
+};
+
+export type EstadoMensajesWhatsappDeps = {
+  buscar: (
+    instancia: string,
+    filtro: { id?: string; jids?: [string, string]; soloSalientes?: boolean; desde?: string; hasta?: string },
+    opts?: { porPagina?: number; maxPaginas?: number },
+  ) => Promise<{ mensajes: MensajeEvolutionMcp[]; truncado: boolean }>;
+  acuses: (instancia: string, proveedorMensajeId: string) => Promise<AcuseEvolutionMcp[]>;
+  ahora: () => Date;
+};
+
+const DEPS_ESTADO_MENSAJES_WHATSAPP_DEFAULT: EstadoMensajesWhatsappDeps = {
+  buscar: async (instancia, filtro, opts) => {
+    const { buscarMensajesEvolution } = await import('../adapters/evolution');
+    return buscarMensajesEvolution(instancia, filtro, opts);
+  },
+  acuses: async (instancia, id) => {
+    const { acusesMensajeEvolution } = await import('../adapters/evolution');
+    return acusesMensajeEvolution(instancia, id);
+  },
+  ahora: () => new Date(),
+};
+
+const MAX_CONSULTAS_ESTADO = 100;
+const STATUS_ENTREGA = new Set(['DELIVERY_ACK']);
+const STATUS_LECTURA = new Set(['READ', 'PLAYED']);
+
+function primeraHora(acuses: AcuseEvolutionMcp[], status: Set<string>): MarcaHora {
+  const deEse = acuses.filter((a) => status.has(a.status));
+  if (deEse.length === 0) return { si: false, hora: null };
+  const horas = deEse.map((a) => a.registradoEn).filter((h): h is string => h !== null).sort();
+  return { si: true, hora: horas[0] ?? null };
+}
+
+async function estadoDeEnvio(
+  instancia: string,
+  m: MensajeEvolutionMcp,
+  deps: EstadoMensajesWhatsappDeps,
+): Promise<EnvioEstado> {
+  const acuses = await deps.acuses(instancia, m.key.id);
+  const leido = primeraHora(acuses, STATUS_LECTURA);
+  const entrega = primeraHora(acuses, STATUS_ENTREGA);
+  // Un READ sin DELIVERY_ACK registrado: se leyó, luego llegó. Se marca entregado SIN hora y
+  // con porLectura=true, para que se sepa que no hubo acuse de entrega propio.
+  const entregado = entrega.si ? { ...entrega, porLectura: false } : leido.si ? { si: true, hora: null, porLectura: true } : { si: false, hora: null, porLectura: false };
+  return {
+    proveedorMensajeId: m.key.id,
+    remoteJid: m.key.remoteJid,
+    remoteJidAlt: m.key.remoteJidAlt,
+    enviadoEn: new Date(m.messageTimestamp * 1000).toISOString(),
+    texto: m.texto,
+    acuses: acuses.map((a) => ({ status: a.status, registradoEn: a.registradoEn })),
+    entregado,
+    leido,
+  };
+}
+
+function telefonoDeJid(jid: string | null): string | null {
+  if (!jid || !jid.endsWith('@s.whatsapp.net')) return null;
+  return jid.split('@')[0].replace(/\D/g, '') || null;
+}
+
+// Primera respuesta del contacto POSTERIOR al primer envío, en ese chat (por jid y por alt).
+// Una consulta por cada forma del chat (teléfono@s.whatsapp.net y, si existe, el @lid): el
+// filtro de Evolution es remoteJid=X OR remoteJidAlt=Y, así que pasando [j, j] por cada forma
+// se cubren las tres maneras en que puede estar guardado un entrante. Un id repetido entre
+// las dos consultas se cuenta una vez.
+async function primeraRespuesta(
+  instancia: string,
+  formasDelChat: string[],
+  despuesDe: number,
+  hastaIso: string,
+  deps: EstadoMensajesWhatsappDeps,
+): Promise<{ respuesta: ItemEstadoMensajes['respuesta']; truncado: boolean }> {
+  const vistos = new Map<string, MensajeEvolutionMcp>();
+  let truncado = false;
+  for (const j of [...new Set(formasDelChat)]) {
+    const r = await deps.buscar(
+      instancia,
+      { jids: [j, j], desde: new Date(despuesDe * 1000).toISOString(), hasta: hastaIso },
+      { porPagina: 50, maxPaginas: 10 },
+    );
+    truncado ||= r.truncado;
+    for (const m of r.mensajes) vistos.set(m.key.id, m);
+  }
+  const entrantes = [...vistos.values()]
+    .filter((m) => m.key.fromMe === false && m.messageTimestamp >= despuesDe)
+    .sort((a, b) => a.messageTimestamp - b.messageTimestamp);
+  const r = entrantes[0];
+  if (!r) return { respuesta: { si: false, hora: null, texto: null, messageType: null, proveedorMensajeId: null }, truncado };
+  return {
+    respuesta: {
+      si: true,
+      hora: new Date(r.messageTimestamp * 1000).toISOString(),
+      texto: r.texto,
+      messageType: r.messageType,
+      proveedorMensajeId: r.key.id,
+    },
+    truncado,
+  };
+}
+
+async function enLotes<T, R>(xs: T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < xs.length; i += n) out.push(...(await Promise.all(xs.slice(i, i + n).map(fn))));
+  return out;
+}
+
+export async function estadoMensajesWhatsappTool(
+  input: EstadoMensajesWhatsappInput,
+  sesion: SesionLanzamiento,
+  deps: EstadoMensajesWhatsappDeps = DEPS_ESTADO_MENSAJES_WHATSAPP_DEFAULT,
+): Promise<EstadoMensajesWhatsappResultado> {
+  const T = 'estado_mensajes_whatsapp';
+  const ids = (input.proveedorMensajeIds ?? []).map((s) => s.trim()).filter(Boolean);
+  const telefonos = (input.telefonos ?? []).map((s) => s.replace(/\D/g, '')).filter(Boolean);
+  if ((ids.length > 0) === (telefonos.length > 0)) {
+    throw new Error(`${T}: pasá proveedorMensajeIds O telefonos (con desde), uno de los dos y no ambos.`);
+  }
+  const n = ids.length || telefonos.length;
+  if (n > MAX_CONSULTAS_ESTADO) throw new Error(`${T}: máximo ${MAX_CONSULTAS_ESTADO} por llamada, llegaron ${n}. Partí la tanda.`);
+
+  const parsear = (s: string | undefined, campo: string): string | null => {
+    if (!s) return null;
+    const ms = Date.parse(s);
+    if (Number.isNaN(ms)) throw new Error(`${T}: ${campo} '${s}' no es una fecha ISO válida`);
+    return new Date(ms).toISOString();
+  };
+  const desde = parsear(input.desde, 'desde');
+  const hasta = parsear(input.hasta, 'hasta') ?? deps.ahora().toISOString();
+  if (telefonos.length > 0 && !desde) {
+    throw new Error(`${T}: con telefonos hace falta desde (ISO con zona, ej. 2026-12-09T14:49:00-05:00): sin él no hay tanda que medir.`);
+  }
+
+  const { instancia } = resolverLineaPropiaWhatsapp(T, sesion, input.instancia);
+  const ahoraIso = deps.ahora().toISOString();
+
+  let items: ItemEstadoMensajes[];
+  if (ids.length > 0) {
+    items = await enLotes(ids, 4, async (id): Promise<ItemEstadoMensajes> => {
+      const { mensajes } = await deps.buscar(instancia, { id }, { porPagina: 1, maxPaginas: 1 });
+      const m = mensajes.find((x) => x.key.id === id);
+      if (!m) {
+        return {
+          consulta: id,
+          telefono: null,
+          encontrado: false,
+          envios: [],
+          respuesta: { si: false, hora: null, texto: null, messageType: null, proveedorMensajeId: null },
+          truncado: false,
+        };
+      }
+      const envio = await estadoDeEnvio(instancia, m, deps);
+      const tel = telefonoDeJid(m.key.remoteJidAlt) ?? telefonoDeJid(m.key.remoteJid);
+      const formas = [m.key.remoteJid, ...(m.key.remoteJidAlt ? [m.key.remoteJidAlt] : [])];
+      const { respuesta, truncado } = await primeraRespuesta(instancia, formas, m.messageTimestamp, ahoraIso, deps);
+      return { consulta: id, telefono: tel, encontrado: true, envios: [envio], respuesta, truncado };
+    });
+  } else {
+    items = await enLotes(telefonos, 4, async (tel): Promise<ItemEstadoMensajes> => {
+      const jid = jidDeTelefono(tel);
+      const { mensajes, truncado: t1 } = await deps.buscar(
+        instancia,
+        { jids: [jid, jid], soloSalientes: true, desde: desde!, hasta },
+        { porPagina: 50, maxPaginas: 2 },
+      );
+      const salientes = mensajes.filter((m) => m.key.fromMe === true).sort((a, b) => a.messageTimestamp - b.messageTimestamp);
+      if (salientes.length === 0) {
+        return {
+          consulta: tel,
+          telefono: tel,
+          encontrado: false,
+          envios: [],
+          respuesta: { si: false, hora: null, texto: null, messageType: null, proveedorMensajeId: null },
+          truncado: t1,
+        };
+      }
+      const envios: EnvioEstado[] = [];
+      for (const m of salientes) envios.push(await estadoDeEnvio(instancia, m, deps));
+      const formas = [jid, ...salientes.map((m) => m.key.remoteJid)];
+      const { respuesta, truncado: t2 } = await primeraRespuesta(instancia, formas, salientes[0].messageTimestamp, ahoraIso, deps);
+      return { consulta: tel, telefono: tel, encontrado: true, envios, respuesta, truncado: t1 || t2 };
+    });
+  }
+
+  const encontrados = items.filter((i) => i.encontrado);
+  return {
+    instancia,
+    owner: sesion.owner,
+    modo: ids.length > 0 ? 'ids' : 'telefonos',
+    desde,
+    hasta: ids.length > 0 ? null : hasta,
+    resumen: {
+      consultados: items.length,
+      encontrados: encontrados.length,
+      entregados: encontrados.filter((i) => i.envios.some((e) => e.entregado.si)).length,
+      leidos: encontrados.filter((i) => i.envios.some((e) => e.leido.si)).length,
+      respondieron: encontrados.filter((i) => i.respuesta.si).length,
+    },
+    items,
+    nota:
+      'Horas en UTC (ISO). enviadoEn y respuesta.hora son el messageTimestamp de WhatsApp. entregado.hora y ' +
+      'leido.hora son DERIVADAS: Evolution no guarda fecha en los acuses y la hora sale del id de la fila del acuse ' +
+      '(el instante en que Evolution lo registró). leido.si=false significa que no hay acuse READ, no que no lo haya ' +
+      'leído: con los recibos de lectura apagados nunca llega. entregado.porLectura=true: hay READ pero no ' +
+      'DELIVERY_ACK registrado. respuesta = primer mensaje entrante del número después del primer envío. ' +
+      'truncado=true: el chat tenía más mensajes de los que se leyeron y la primera respuesta podría estar afuera.',
+  };
+}
+
 // --- enviar_correo_directo (ESCRITURA, 2026-09-01) -------------------------------------
 //
 // El movimiento que le faltaba al MCP para "mandale este correo a esta cuenta, ya" sin armar
