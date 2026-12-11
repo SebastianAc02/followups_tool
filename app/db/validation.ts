@@ -400,6 +400,32 @@ export const MOTIVO_DESCARTE_CON_RETORNO: MotivoDescarte = 'congelada';
 export const FUENTES_LEAD = ['inbound', 'outbound', 'evento', 'referido'] as const;
 export type FuenteLead = (typeof FUENTES_LEAD)[number];
 
+// La relacion de la cuenta con OnePay DESPUES de la venta (vista de customer success, 2026-12-11).
+// Eje distinto de la etapa del embudo: estado_notion dice donde esta el deal, esto dice si la
+// empresa opera como cliente. Hasta hoy la unica accion cercana era marcar_perdida, que deja a un
+// cliente que se fue contado como deal perdido y lo devuelve al embudo de prospeccion.
+//   - cliente_activo: opera con OnePay.
+//   - cliente_sin_operar: firmo y nunca opero (cero pagos procesados).
+//   - churn: ya fue cliente y se fue. No se vuelve a atacar por ahora.
+//   - no_cliente: el default de toda la base.
+export const ESTADOS_CLIENTE = ['cliente_activo', 'cliente_sin_operar', 'churn', 'no_cliente'] as const;
+export type EstadoCliente = (typeof ESTADOS_CLIENTE)[number];
+// Los que cuentan como cartera: los que lee la accion `clientes` por default.
+export const ESTADOS_CARTERA: readonly EstadoCliente[] = ['cliente_activo', 'cliente_sin_operar', 'churn'];
+
+// Que papel cumple una persona del lado de un cliente. Una persona puede tener mas de uno (el
+// gerente que ademas maneja OnePay), por eso la columna guarda un CONJUNTO y no un valor: se
+// escribe en orden canonico separado por coma, y el CHECK de la migracion 0034 acepta solo las
+// siete combinaciones de este orden.
+export const ROLES_CLIENTE = ['gerente', 'maneja_onepay', 'equipo'] as const;
+export type RolCliente = (typeof ROLES_CLIENTE)[number];
+
+// Si el correo de un contacto sirve (2026-12-11). NULL = nadie lo verifico, que NO es valido.
+// rebote_hard saca al contacto de todo envio de correo (campanas, cadencias, correo directo);
+// rebote_soft es una advertencia y no bloquea.
+export const ESTADOS_EMAIL = ['valido', 'rebote_hard', 'rebote_soft'] as const;
+export type EstadoEmail = (typeof ESTADOS_EMAIL)[number];
+
 export const ADVERTENCIA_SIN_VERIFICAR =
   'nadie verifico si esta cuenta es de un aliado: entra a la lista MARCADA, no como limpia';
 

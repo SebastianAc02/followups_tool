@@ -169,6 +169,21 @@ import {
   registrarPasoEnviadoConToque,
   marcarPasoInscripcionFallo,
   type PrepararEnvioCorreoDirectoResultado,
+  marcarEstadoCliente,
+  type MarcarEstadoClienteInput,
+  type MarcarEstadoClienteResultado,
+  marcarSinComunicaciones,
+  type MarcarSinComunicacionesInput,
+  type MarcarSinComunicacionesResultado,
+  clientes,
+  type ClientesInput,
+  type ClientesResultado,
+  backfillMarcasContacto,
+  type BackfillMarcasContactoInput,
+  type BackfillMarcasContactoResultado,
+  empresasSinComunicacionesDeCampana,
+  contactosReboteHardDeCampana,
+  emailsConReboteHard,
 } from '../db/repository';
 import { textoPlanoAHtml } from '../core/texto-plano-html';
 import {
@@ -651,6 +666,27 @@ export function marcarFuenteLeadTool(input: MarcarFuenteLeadInput, idOrganizacio
 
 export function marcarTareaBloqueanteTool(input: MarcarTareaBloqueanteInput, idOrganizacion: number) {
   return marcarTareaBloqueante(input, idOrganizacion);
+}
+
+// --- customer success (ESCRITURA y LECTURA, 2026-12-11) --------------------------------
+//
+// Adaptadores delgados. Toda la escritura vive en el dominio, en transaccion, y lo que vuelve
+// es la fila releida mas el conteo de la organizacion despues de escribir.
+
+export function marcarEstadoClienteTool(input: MarcarEstadoClienteInput, idOrganizacion: number): MarcarEstadoClienteResultado {
+  return marcarEstadoCliente(input, idOrganizacion);
+}
+
+export function marcarSinComunicacionesTool(input: MarcarSinComunicacionesInput, idOrganizacion: number): MarcarSinComunicacionesResultado {
+  return marcarSinComunicaciones(input, idOrganizacion);
+}
+
+export function clientesTool(input: ClientesInput, idOrganizacion: number): ClientesResultado {
+  return clientes(input, idOrganizacion);
+}
+
+export function backfillMarcasContactoTool(input: BackfillMarcasContactoInput): BackfillMarcasContactoResultado {
+  return backfillMarcasContacto(input);
 }
 
 // --- tandas (la lista del dia, ya ordenada) -------------------------------------------
@@ -1809,6 +1845,10 @@ export type LanzarCampanaResultado = {
   readiness: { canal: Canal; listo: boolean; motivo: string | null }[];
   destinatarios: { empresa: string; idEmpresa: string; contacto: string | null; email: string | null; telefono: string | null; canales: string[]; toques: number }[];
   bloqueadas: { empresa: string; idEmpresa: string; motivo: string }[];
+  // Empresas del segmento que NO se inscriben por estar marcadas sin comunicaciones masivas.
+  saltadasSinComunicaciones: { idEmpresa: string; empresa: string; motivo: string | null }[];
+  // Contactos del segmento con rebote_hard: no reciben correo (la seleccion los trata sin email).
+  contactosReboteHard: { idContacto: number; idEmpresa: string; email: string | null }[];
   // Lo que el empujon mandaria ADEMAS de esta campana: materializarYEmpujarAhora barre TODAS
   // las campanas activas, no solo esta. Se dice antes de confirmar, no despues.
   colateral: { idPasoInscripcion: number; canal: string; empresa: string | null }[];
@@ -1842,9 +1882,23 @@ export async function lanzarCampanaTool(
   const filas = previsualizarInscripcionCampana(input.idCampana, idOrganizacion) ?? [];
   const elegibles = filas.filter((f) => f.idContacto != null);
   const bloqueadas = filas.filter((f) => f.idContacto == null);
+  const saltadasSinComunicaciones = empresasSinComunicacionesDeCampana(input.idCampana, idOrganizacion);
+  const contactosReboteHard = canales.includes('correo') ? contactosReboteHardDeCampana(input.idCampana, idOrganizacion) : [];
 
   const bloqueos: string[] = [];
   const advertencias: string[] = [];
+  if (saltadasSinComunicaciones.length > 0) {
+    advertencias.push(
+      `${saltadasSinComunicaciones.length} empresa(s) del segmento quedan FUERA por estar marcadas sin comunicaciones masivas: ` +
+        `${saltadasSinComunicaciones.map((e) => e.empresa).join(', ')}. No se inscriben ni reciben nada.`,
+    );
+  }
+  if (contactosReboteHard.length > 0) {
+    advertencias.push(
+      `${contactosReboteHard.length} contacto(s) del segmento tienen el correo con rebote duro: no reciben correo; ` +
+        'la seleccion de destinatario los trata como sin email.',
+    );
+  }
 
   if (camp.estado !== 'borrador') {
     // El puntero a empujar_envios no es cortesía (2026-07-28): este bloqueo era un callejón sin
@@ -1928,6 +1982,8 @@ export async function lanzarCampanaTool(
       toques: f.toquesTotales,
     })),
     bloqueadas: bloqueadas.map((f) => ({ empresa: f.nombreEmpresa, idEmpresa: f.idEmpresa, motivo: 'sin contacto con email ni teléfono utilizable' })),
+    saltadasSinComunicaciones,
+    contactosReboteHard,
     colateral,
     colateralNota:
       'Son los pasos YA materializados de otras campañas que este mismo empujón sacaría. No incluye los que ' +
@@ -2869,6 +2925,8 @@ export type EnviarCorreoDirectoResultado = {
   contactoExistente: { idContacto: number; email: string | null } | null;
   bloqueos: string[];
   advertencias: string[];
+  // Direcciones que se pidieron y NO se usan porque tienen rebote_hard registrado.
+  saltadosReboteHard: { email: string; idContacto: number; idEmpresa: string; fecha: string | null; fuente: string | null }[];
   // Releído DESPUÉS de mandar. null mientras confirmado sea false.
   envio: {
     idCampana: number;
@@ -2908,7 +2966,21 @@ export async function enviarCorreoDirectoTool(
   const bloqueos: string[] = [];
   const advertencias: string[] = [];
 
-  if (destinatarios.length === 0) bloqueos.push('destinatarios vacío: hace falta al menos un email de destino');
+  // Customer success (0034): una direccion con rebote duro no se intenta. Se saca de la lista y se
+  // dice; si no queda ningun destinatario, el envio se bloquea.
+  const saltadosReboteHard = emailsConReboteHard([...destinatarios, ...cc]);
+  const setRebotados = new Set(saltadosReboteHard.map((r) => r.email));
+  if (setRebotados.size > 0) {
+    advertencias.push(
+      `se saltan ${setRebotados.size} direccion(es) con rebote duro registrado: ${[...setRebotados].join(', ')}. No se les manda.`,
+    );
+  }
+  const destinatariosPedidos = destinatarios.length;
+  destinatarios.splice(0, destinatarios.length, ...destinatarios.filter((d) => !setRebotados.has(d.toLowerCase())));
+  cc.splice(0, cc.length, ...cc.filter((d) => !setRebotados.has(d.toLowerCase())));
+  if (destinatariosPedidos > 0 && destinatarios.length === 0) {
+    bloqueos.push('todos los destinatarios tienen rebote duro registrado: no queda a quien mandarle');
+  } else if (destinatarios.length === 0) bloqueos.push('destinatarios vacío: hace falta al menos un email de destino');
   for (const d of destinatarios) if (!EMAIL_RE.test(d)) bloqueos.push(`'${d}' no es un email válido`);
   for (const d of cc) if (!EMAIL_RE.test(d)) bloqueos.push(`cc '${d}' no es un email válido`);
   if (!asunto) bloqueos.push('asunto vacío');
@@ -2934,7 +3006,7 @@ export async function enviarCorreoDirectoTool(
 
   const cuerpoHtml = textoPlanoAHtml(cuerpoTexto);
 
-  const base = { idEmpresa: input.idEmpresa, empresaNombre, destinatarios, cc, asunto, cuerpoHtml, remitente, contactoExistente, bloqueos, advertencias };
+  const base = { idEmpresa: input.idEmpresa, empresaNombre, destinatarios, cc, asunto, cuerpoHtml, remitente, contactoExistente, bloqueos, advertencias, saltadosReboteHard };
 
   if (input.confirmar !== true || bloqueos.length > 0) {
     return {
