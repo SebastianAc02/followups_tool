@@ -49,6 +49,16 @@ export function crearDbPrueba() {
       -- Migracion 0032: espejo del Estado de la ficha de Notion, con el mismo CHECK que produccion.
       estado_ficha_notion TEXT CHECK (estado_ficha_notion IS NULL OR estado_ficha_notion IN ('lead','on_hold','contacto_iniciado','reunion_agendada','oportunidad','cierre_documentacion','enviar_contrato','firma_pendiente','contrato_firmado','firma_pago')),
       estado_ficha_notion_fecha TEXT,
+      -- Migracion 0034: estado de cliente y sin comunicaciones masivas, con el mismo CHECK que produccion.
+      estado_cliente TEXT NOT NULL DEFAULT 'no_cliente' CHECK (estado_cliente IN ('cliente_activo','cliente_sin_operar','churn','no_cliente')),
+      estado_cliente_fecha TEXT,
+      estado_cliente_fuente TEXT,
+      estado_cliente_nota TEXT,
+      estado_cliente_quien TEXT,
+      sin_comunicaciones_masivas INTEGER NOT NULL DEFAULT 0 CHECK (sin_comunicaciones_masivas IN (0,1)),
+      sin_comunicaciones_motivo TEXT,
+      sin_comunicaciones_fecha TEXT,
+      sin_comunicaciones_quien TEXT,
       prioridad_comercial INTEGER,
       pasarela_actual TEXT,
       categoria TEXT,
@@ -127,7 +137,12 @@ export function crearDbPrueba() {
       email TEXT,
       linkedin TEXT,
       notas TEXT,
-      fuente TEXT NOT NULL
+      fuente TEXT NOT NULL,
+      -- Migracion 0034: papel de la persona del lado del cliente, conjunto en orden canonico.
+      rol_cliente TEXT CHECK (rol_cliente IS NULL OR rol_cliente IN ('gerente','maneja_onepay','equipo','gerente,maneja_onepay','gerente,equipo','maneja_onepay,equipo','gerente,maneja_onepay,equipo')),
+      estado_email TEXT CHECK (estado_email IS NULL OR estado_email IN ('valido','rebote_hard','rebote_soft')),
+      estado_email_fecha TEXT,
+      estado_email_fuente TEXT
     );
 
     CREATE UNIQUE INDEX uq_contacto_principal ON contacto(id_empresa) WHERE es_principal = 1;
@@ -486,6 +501,20 @@ export function crearDbPrueba() {
       estado TEXT NOT NULL DEFAULT 'calentando',
       techo_diario INTEGER NOT NULL DEFAULT 25,
       fecha_creacion TEXT
+    );
+
+    -- Migracion 0034: historial del estado de cliente.
+    CREATE TABLE empresa_estado_cliente_historial (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id_empresa TEXT NOT NULL,
+      estado_anterior TEXT,
+      estado_nuevo TEXT NOT NULL CHECK (estado_nuevo IN ('cliente_activo','cliente_sin_operar','churn','no_cliente')),
+      fecha TEXT NOT NULL,
+      fuente TEXT NOT NULL,
+      nota TEXT,
+      quien TEXT NOT NULL,
+      registrado_en TEXT NOT NULL,
+      id_organizacion INTEGER NOT NULL
     );
 
     CREATE TABLE empresa_estado_historial (

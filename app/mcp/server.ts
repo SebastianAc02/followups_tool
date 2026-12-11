@@ -36,6 +36,10 @@ import {
   marcarDescarteTool,
   marcarCanalTool,
   marcarTareaBloqueanteTool,
+  marcarEstadoClienteTool,
+  marcarSinComunicacionesTool,
+  clientesTool,
+  backfillMarcasContactoTool,
   marcarFuenteLeadTool,
   tandasTool,
   dashboardCroTool,
@@ -87,6 +91,9 @@ import {
   ALIADOS,
   MOTIVOS_DESCARTE,
   FUENTES_LEAD,
+  ESTADOS_CLIENTE,
+  ROLES_CLIENTE,
+  ESTADOS_EMAIL,
   TIPOS_PLAN,
   ORIGENES_PLAN,
   RITMOS_INGRESO,
@@ -106,6 +113,7 @@ export const TOOLS_LECTURA = [
   'aperturas_whatsapp',
   'buscar_empresa',
   'cambios_desde',
+  'clientes',
   'cobertura_geografica',
   'cola',
   'cuentas',
@@ -128,6 +136,7 @@ export const TOOLS_ESCRITURA = [
   'archivar_chat_whatsapp',
   'actualizar_empresa',
   'aplazar_seguimiento',
+  'backfill_marcas_contacto',
   'cambiar_cadencia',
   'correr_cadencia',
   'crear_cadencia',
@@ -142,11 +151,13 @@ export const TOOLS_ESCRITURA = [
   'marcar_aliado',
   'marcar_canal',
   'marcar_descarte',
+  'marcar_estado_cliente',
   'marcar_fuente_lead',
   'marcar_grupo',
   'marcar_tarea_bloqueante',
   'marcar_no_ejecutado',
   'marcar_perdida',
+  'marcar_sin_comunicaciones',
   'mover_estado',
   'planear_dia',
   'programar_envios',
@@ -193,6 +204,15 @@ const TIPO_TOQUE_DESCRIBE =
   'deriva de la etapa de la cuenta ni del canal. La derivacion por etapa es justo lo que contamino el ' +
   'mix hasta hoy, porque la etapa la mueve el toque mismo: la llamada fria que consigue la reunion ' +
   'deja la cuenta en reunion_agendada y despues se cuenta como toque de reunion.';
+
+const ROL_CLIENTE_DESCRIBE =
+  'Papel de la persona del lado de un CLIENTE, como lista: gerente (decide), maneja_onepay (opera OnePay en el dia a ' +
+  'dia), equipo (el resto). Una persona puede tener dos: ["gerente","maneja_onepay"]. OMITILO si nadie lo dijo: ' +
+  'vacio significa "no se dijo", no "equipo".';
+
+const ESTADO_EMAIL_DESCRIBE =
+  'Si el correo sirve: valido | rebote_hard (rebote duro: el contacto sale de TODO envio de correo, campanas, ' +
+  'cadencias y enviar_correo_directo) | rebote_soft (aviso, no bloquea). Vacio = nadie lo verifico, que NO es valido.';
 
 // Organizacion default para las WRITE tools cuando el caller no la fija (solo el server
 // standalone legacy, que hoy corre en modo solo-lectura y por tanto nunca registra escritura).
@@ -786,6 +806,86 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
   );
 
   server.registerTool(
+    'marcar_estado_cliente',
+    {
+      description:
+        'Fija la relacion POSTVENTA de un lote de empresas: cliente_activo (opera con OnePay), cliente_sin_operar ' +
+        '(firmo y nunca opero), churn (fue cliente y se fue; no se vuelve a atacar por ahora) o no_cliente (el default). ' +
+        'Eje aparte de la etapa del embudo: NO mueve estado_notion. Para un cliente que se fue usa esto con churn, no ' +
+        'marcar_perdida, que lo contaria como deal perdido. ' +
+        'Escribe TODO el lote en una transaccion: si una sola empresa no existe, esta absorbida o es de otra ' +
+        'organizacion, falla y no escribe ninguna, con la lista de problemas. Lotes de 10 o mas toman respaldo VACUUM ' +
+        'INTO antes. Una empresa que ya esta en ese estado no se toca (sinCambio), asi que repetir el lote es ' +
+        'idempotente. Cada cambio deja fila en el historial de estado de cliente. Devuelve cada empresa RELEIDA, la ' +
+        'transicion escrita y el conteo por estado de toda la organizacion despues de escribir.',
+      inputSchema: {
+        empresas: z
+          .array(
+            z.object({
+              idEmpresa: z.string().min(1).describe('empresa.id_empresa'),
+              nota: z.string().min(1).optional().describe('Nota de esta empresa. Le gana a la nota comun'),
+            }),
+          )
+          .min(1)
+          .max(300)
+          .describe('1 a 300 empresas'),
+        estado: z.enum(ESTADOS_CLIENTE),
+        fecha: z.string().min(1).optional().describe('YYYY-MM-DD del hecho (cuando empezo a operar, cuando se fue). Default hoy'),
+        fuente: z.string().min(1).describe('De donde salio: metabase, notion, operador. OBLIGATORIO'),
+        quien: z.string().min(1).describe('Quien lo dijo, con nombre. OBLIGATORIO'),
+        nota: z.string().min(1).optional().describe('Nota comun del lote'),
+      },
+    },
+    async (input) => {
+      const r = marcarEstadoClienteTool(input as Parameters<typeof marcarEstadoClienteTool>[0], idOrganizacion);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    'marcar_sin_comunicaciones',
+    {
+      description:
+        'Marca (activa:true) o levanta (activa:false) que una empresa NO recibe comunicaciones masivas: queda fuera de ' +
+        'lanzar_campana, correr_cadencia y programar_envios, que la saltan y lo dicen en su resultado, y el worker no ' +
+        'empuja ningun paso suyo aunque ya estuviera materializado (queda pendiente, no se borra). A la empresa se le ' +
+        'habla uno a uno. motivo es obligatorio al marcar. Todo el lote en una transaccion; si una empresa no existe o ' +
+        'esta absorbida, no escribe ninguna. Devuelve cada empresa RELEIDA y el total marcado en la organizacion.',
+      inputSchema: {
+        idsEmpresa: z.array(z.string().min(1)).min(1).max(300),
+        activa: z.boolean().describe('true marca, false levanta la marca y limpia motivo, fecha y quien'),
+        motivo: z.string().min(1).optional().describe('Por que. OBLIGATORIO con activa:true'),
+        quien: z.string().min(1).describe('Quien lo dijo, con nombre. OBLIGATORIO'),
+      },
+    },
+    async (input) => {
+      const r = marcarSinComunicacionesTool(input as Parameters<typeof marcarSinComunicacionesTool>[0], idOrganizacion);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    'backfill_marcas_contacto',
+    {
+      description:
+        'Pasa a columnas lo que la carga de contactos dejo escrito en notas: el rol de cliente ("rol: gerente", ' +
+        '"rol: maneja_onepay", "rol: equipo", "rol: gerente; tambien maneja_onepay") y el estado del email ' +
+        '("email rebotado (hard) Mailsuite 2026-12-02" -> rebote_hard con su fecha y fuente; "(soft)" -> rebote_soft). ' +
+        'En SECO por default: sin confirmar:true no escribe nada y devuelve lo que escribiria. Idempotente: lo que ya ' +
+        'coincide no se toca, y lo que ya tiene un valor DISTINTO tampoco (sale en conflictos, se resuelve con ' +
+        'actualizar_contacto). Las notas con "rol:" sin rol reconocible salen en ilegibles. Con confirmar:true toma ' +
+        'respaldo VACUUM INTO, escribe en una transaccion y devuelve cada contacto RELEIDO.',
+      inputSchema: {
+        confirmar: z.boolean().optional().describe('true escribe. Default false (seco)'),
+      },
+    },
+    async (input) => {
+      const r = backfillMarcasContactoTool(input as Parameters<typeof backfillMarcasContactoTool>[0]);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
     'marcar_fuente_lead',
     {
       description:
@@ -907,6 +1007,14 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
           .boolean()
           .optional()
           .describe('Key decision maker. GANA sobre esPrincipal al resolver a quién se le manda la cadencia'),
+        rolCliente: z
+          .array(z.enum(ROLES_CLIENTE))
+          .min(1)
+          .optional()
+          .describe(ROL_CLIENTE_DESCRIBE),
+        estadoEmail: z.enum(ESTADOS_EMAIL).optional().describe(ESTADO_EMAIL_DESCRIBE),
+        estadoEmailFecha: z.string().min(1).optional().describe('YYYY-MM-DD del hecho (el dia del rebote). Default hoy'),
+        estadoEmailFuente: z.string().min(1).optional().describe('De donde salio: mailsuite, gmail, operador. OBLIGATORIA con estadoEmail'),
         fuente: z.string().min(1).optional().describe("De dónde salió el dato. Default 'mcp'"),
         forzar: z.boolean().optional().describe('Crea aunque ya haya un contacto con ese email o teléfono en la empresa'),
       },
@@ -941,6 +1049,19 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
         notas: z.string().min(1).optional(),
         esPrincipal: z.boolean().optional().describe('Exclusivo por empresa: true degrada al anterior'),
         esKdm: z.boolean().optional().describe('GANA sobre esPrincipal al resolver el destinatario de la cadencia'),
+        rolCliente: z
+          .array(z.enum(ROLES_CLIENTE))
+          .min(1)
+          .nullable()
+          .optional()
+          .describe(`null BORRA el rol. ${ROL_CLIENTE_DESCRIBE}`),
+        estadoEmail: z
+          .enum(ESTADOS_EMAIL)
+          .nullable()
+          .optional()
+          .describe(`null BORRA el estado (vuelve a "nadie lo verifico"). Cambiar el email sin mandar estadoEmail lo vuelve null. ${ESTADO_EMAIL_DESCRIBE}`),
+        estadoEmailFecha: z.string().min(1).optional().describe('YYYY-MM-DD del hecho. Default hoy'),
+        estadoEmailFuente: z.string().min(1).optional().describe('mailsuite, gmail, operador. OBLIGATORIA con estadoEmail'),
         forzar: z.boolean().optional().describe('Escribe aunque el email o el teléfono ya sea de otro contacto de la empresa'),
       },
     },
@@ -1700,6 +1821,30 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
 
   // La lista para cruzar contra Notion. La llave es notionPageId, nunca el nombre: cruzar 482
   // paginas contra 476 cuentas por nombre dio 326 falsas diferencias, y por page_id dio 9.
+  server.registerTool(
+    'clientes',
+    {
+      description:
+        'La cartera por estado de cliente (vista de customer success). Por default trae cliente_activo, ' +
+        'cliente_sin_operar y churn; estados filtra (["no_cliente"] tambien vale). Cada empresa sale con su estado, ' +
+        'fecha, fuente, nota y quien, la marca de sin comunicaciones masivas con su motivo, y sus contactos ' +
+        'agrupados por rol: gerente, manejaOnepay, equipo y sinRol (una persona con dos roles sale en los dos). ' +
+        'tieneGerente dice si alguien esta marcado gerente; soloSinGerente:true deja solo las que no. Cada contacto ' +
+        'trae su estadoEmail. conteoPorEstado es el total de la organizacion, sin filtros.',
+      inputSchema: {
+        idOrganizacion: z.number().int().positive().optional().describe('Default: 1 (Onepay)'),
+        estados: z.array(z.enum(ESTADOS_CLIENTE)).min(1).optional().describe('Default: cliente_activo, cliente_sin_operar, churn'),
+        soloSinGerente: z.boolean().optional().describe('Solo las empresas sin ningun contacto con rol gerente'),
+        soloSinComunicaciones: z.boolean().optional().describe('Solo las marcadas sin comunicaciones masivas'),
+        idEmpresa: z.string().min(1).optional().describe('Una sola empresa'),
+      },
+    },
+    async ({ idOrganizacion, ...resto }) => {
+      const r = clientesTool(resto, idOrganizacion ?? 1);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
   server.registerTool(
     'cuentas',
     {

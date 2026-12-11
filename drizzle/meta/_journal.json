@@ -232,6 +232,20 @@
       "when": 1785920100000,
       "tag": "0033_auditoria_estado_ficha_notion",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1785930000000,
+      "tag": "0034_estado_cliente",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1785930100000,
+      "tag": "0035_auditoria_estado_cliente",
+      "breakpoints": true
     }
   ]
 }

@@ -80,6 +80,23 @@ export const empresa = sqliteTable('empresa', {
   // contrato_firmado, que la interna no tiene. La fecha es el ISO UTC de la lectura.
   estadoFichaNotion: text('estado_ficha_notion'),
   estadoFichaNotionFecha: text('estado_ficha_notion_fecha'),
+  // Relacion de la empresa con OnePay despues de la venta (migracion 0034, 2026-12-11). Uno de
+  // ESTADOS_CLIENTE, NOT NULL con default no_cliente. Eje aparte de estadoNotion: la etapa dice
+  // donde esta el deal, esto dice si opera como cliente. Lo escribe marcarEstadoCliente, que deja
+  // cada cambio en empresa_estado_cliente_historial. La fecha es el dia del hecho (YYYY-MM-DD),
+  // no el de la escritura.
+  estadoCliente: text('estado_cliente').notNull().default('no_cliente'),
+  estadoClienteFecha: text('estado_cliente_fecha'),
+  estadoClienteFuente: text('estado_cliente_fuente'),
+  estadoClienteNota: text('estado_cliente_nota'),
+  estadoClienteQuien: text('estado_cliente_quien'),
+  // La empresa no recibe NADA masivo (campanas, cadencias, envios programados). Se le habla uno a
+  // uno. 0/1, default 0. El motivo es obligatorio al marcarla: una exclusion sin porque es una
+  // exclusion que nadie se atreve a levantar.
+  sinComunicacionesMasivas: integer('sin_comunicaciones_masivas').notNull().default(0),
+  sinComunicacionesMotivo: text('sin_comunicaciones_motivo'),
+  sinComunicacionesFecha: text('sin_comunicaciones_fecha'),
+  sinComunicacionesQuien: text('sin_comunicaciones_quien'),
   prioridadComercial: integer('prioridad_comercial'),
   pasarelaActual: text('pasarela_actual'),
   categoria: text('categoria'),
@@ -203,6 +220,15 @@ export const contacto = sqliteTable('contacto', {
   notas: text('notas'),
   esPrincipal: integer('es_principal').notNull().default(0),
   fuente: text('fuente').notNull(),
+  // Papel de la persona del lado de un cliente (migracion 0034). Conjunto de ROLES_CLIENTE en
+  // orden canonico separado por coma ('gerente,maneja_onepay'). NULL = nadie lo dijo.
+  rolCliente: text('rol_cliente'),
+  // Si el correo sirve (migracion 0034): uno de ESTADOS_EMAIL o NULL (nadie lo verifico).
+  // rebote_hard saca al contacto de todo envio de correo. Fecha del hecho y fuente (mailsuite,
+  // gmail, operador).
+  estadoEmail: text('estado_email'),
+  estadoEmailFecha: text('estado_email_fecha'),
+  estadoEmailFuente: text('estado_email_fuente'),
 });
 
 export const empresaUsuarios = sqliteTable('empresa_usuarios', {
@@ -817,6 +843,26 @@ export const empresaEstadoHistorial = sqliteTable('empresa_estado_historial', {
   origen: text('origen'),
   idOrganizacion: integer('id_organizacion').notNull().default(1),
 });
+
+// Historial del estado de cliente (migracion 0034). Una fila por cambio, con la procedencia
+// completa. Hermana de empresa_estado_historial: aquella guarda la etapa del embudo, esta la
+// relacion postventa. `fecha` es el dia del hecho; `registradoEn` el instante de la escritura.
+export const empresaEstadoClienteHistorial = sqliteTable(
+  'empresa_estado_cliente_historial',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    idEmpresa: text('id_empresa').notNull(),
+    estadoAnterior: text('estado_anterior'),
+    estadoNuevo: text('estado_nuevo').notNull(),
+    fecha: text('fecha').notNull(),
+    fuente: text('fuente').notNull(),
+    nota: text('nota'),
+    quien: text('quien').notNull(),
+    registradoEn: text('registrado_en').notNull(),
+    idOrganizacion: integer('id_organizacion').notNull(),
+  },
+  (t) => [index('idx_estado_cliente_historial_empresa').on(t.idEmpresa, t.registradoEn)],
+);
 
 // Foto diaria de la etapa de cada empresa (2026-07-25). Una fila por empresa por dia. De aca
 // salen las transiciones del tramo que se mueve a mano en Notion (cierre_documentacion ->

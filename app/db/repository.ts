@@ -64,6 +64,7 @@ import {
   identidadDecision,
   plan,
   prospeccion,
+  empresaEstadoClienteHistorial,
 } from './schema';
 import type { OrigenFin } from '../core/reinscripcion';
 import type { CambioNotion } from '../core/ports/sync';
@@ -160,6 +161,13 @@ import {
   MOTIVOS_DESCARTE,
   FUENTES_LEAD,
   type FuenteLead,
+  ESTADOS_CLIENTE,
+  ESTADOS_CARTERA,
+  type EstadoCliente,
+  ROLES_CLIENTE,
+  type RolCliente,
+  ESTADOS_EMAIL,
+  type EstadoEmail,
   MOTIVO_DESCARTE_CON_RETORNO,
   type MotivoDescarte,
   ADVERTENCIA_SIN_VERIFICAR,
@@ -319,6 +327,12 @@ const ultimoResultadoNoLlego = sql`COALESCE((SELECT ${toque.resultado} FROM ${to
 // toques (T4 ya los movio). Cualquier query que liste o cuente empresas debe incluir
 // este predicado; no hacerlo fue el bug de 'Global IP' duplicado.
 const EMPRESA_VIVA = isNull(empresa.operaBajoId);
+
+// El email de un contacto tal como lo ve quien elige destinatario de una campana: un correo con
+// rebote duro (contacto.estado_email = 'rebote_hard', migracion 0034) cuenta como si no existiera,
+// asi la regla de faltantes elige otro contacto u otro canal en vez de insistir en una direccion
+// que ya se sabe muerta.
+const EMAIL_ENVIABLE = sql<string | null>`CASE WHEN ${contacto.estadoEmail} = 'rebote_hard' THEN NULL ELSE ${contacto.email} END`;
 
 // EN_PIPELINE (Task 7, plan 2026-07-15-embudo-real-y-registro): una empresa esta en el
 // pipeline si de verdad se trabajo -- llego por Notion (notion_page_id) o tiene al menos
@@ -3293,12 +3307,14 @@ export type CuentaCorrida = {
   // Los pasos que calificaban por estado pero no tienen fecha programada: no se les puede
   // sumar dias a una fecha que no existe. Salen listados en vez de desaparecer.
   pasosSinFecha: number[];
+  // Pasos de correo cuyo destinatario tiene rebote_hard: no se corrieron porque no van a salir.
+  pasosSaltadosReboteHard: number[];
   cadenciaDespues: CadenciaDeEmpresa;
 };
 
 export type RechazoCorrer = {
   idEmpresa: string;
-  motivo: 'empresa_no_existe' | 'otra_organizacion' | 'identidad_absorbida';
+  motivo: 'empresa_no_existe' | 'otra_organizacion' | 'identidad_absorbida' | 'sin_comunicaciones_masivas';
   detalle: string;
 };
 
@@ -3326,6 +3342,8 @@ export function correrCadencia(input: CorrerCadenciaInput, idOrganizacion: numbe
         organizacionActivaId: empresa.organizacionActivaId,
         operaBajoId: empresa.operaBajoId,
         proximoFollowUpFecha: empresa.proximoFollowUpFecha,
+        sinComunicacionesMasivas: empresa.sinComunicacionesMasivas,
+        sinComunicacionesMotivo: empresa.sinComunicacionesMotivo,
       })
       .from(empresa)
       .where(eq(empresa.idEmpresa, idEmpresa))
@@ -3357,6 +3375,16 @@ export function correrCadencia(input: CorrerCadenciaInput, idOrganizacion: numbe
       });
       continue;
     }
+    if (emp.sinComunicacionesMasivas === 1) {
+      rechazos.push({
+        idEmpresa,
+        motivo: 'sin_comunicaciones_masivas',
+        detalle:
+          `La cuenta ${idEmpresa} esta marcada sin comunicaciones masivas (${emp.sinComunicacionesMotivo ?? 'sin motivo'}): ` +
+          'no corre cadencia. Sus pasos pendientes no salen mientras tenga la marca; para bajarla de la secuencia, sacar_de_cadencia.',
+      });
+      continue;
+    }
 
     const fechaSeguimientoAntes = emp.proximoFollowUpFecha;
     const escrito = db.transaction((tx) => {
@@ -3377,10 +3405,12 @@ export function correrCadencia(input: CorrerCadenciaInput, idOrganizacion: numbe
           canal: pasoInscripcion.canal,
           estado: pasoInscripcion.estado,
           fechaProgramada: pasoInscripcion.fechaProgramada,
+          estadoEmail: contacto.estadoEmail,
         })
         .from(pasoInscripcion)
         .innerJoin(destinatario, eq(destinatario.idDestinatario, pasoInscripcion.idDestinatario))
         .innerJoin(inscripcion, eq(inscripcion.idInscripcion, destinatario.idInscripcion))
+        .leftJoin(contacto, eq(contacto.idContacto, destinatario.idContacto))
         .leftJoin(campana, eq(campana.idCampana, inscripcion.idCampana))
         .where(and(...condiciones))
         .orderBy(pasoInscripcion.idPasoInscripcion)
@@ -3388,8 +3418,15 @@ export function correrCadencia(input: CorrerCadenciaInput, idOrganizacion: numbe
 
       const corridos: PasoCorrido[] = [];
       const sinFecha: number[] = [];
+      const reboteHard: number[] = [];
 
       for (const c of candidatos) {
+        // Un correo a una direccion con rebote duro no sale nunca (compuerta del worker): correrle
+        // la fecha seria fingir que sigue en la secuencia. Se salta y se lista.
+        if (c.canal === 'correo' && c.estadoEmail === 'rebote_hard') {
+          reboteHard.push(c.idPasoInscripcion);
+          continue;
+        }
         if (!c.fechaProgramada) {
           sinFecha.push(c.idPasoInscripcion);
           continue;
@@ -3447,7 +3484,7 @@ export function correrCadencia(input: CorrerCadenciaInput, idOrganizacion: numbe
         })
         .run();
 
-      return { empresa: leerEmpresaEscrita(tx, idEmpresa), corridos, sinFecha, fechaSeguimientoAhora };
+      return { empresa: leerEmpresaEscrita(tx, idEmpresa), corridos, sinFecha, reboteHard, fechaSeguimientoAhora };
     });
 
     cuentas.push({
@@ -3457,6 +3494,7 @@ export function correrCadencia(input: CorrerCadenciaInput, idOrganizacion: numbe
       fechaSeguimientoAhora: escrito.empresa.proximoFollowUpFecha,
       pasosCorridos: escrito.corridos,
       pasosSinFecha: escrito.sinFecha,
+      pasosSaltadosReboteHard: escrito.reboteHard,
       // Releida de la base despues de escribir: la prueba de donde quedaron las fechas, no un "ok".
       cadenciaDespues: estadoCadencia({ idEmpresa }, idOrganizacion).cuentas[0],
     });
@@ -4032,6 +4070,12 @@ export type ContactoEscrito = {
   esPrincipal: boolean;
   esKeyDecisionMaker: boolean;
   fuente: string;
+  // Papel del lado del cliente, como conjunto. null = nadie lo dijo.
+  rolCliente: RolCliente[] | null;
+  // Si el correo sirve. null = nadie lo verifico (no es lo mismo que valido).
+  estadoEmail: EstadoEmail | null;
+  estadoEmailFecha: string | null;
+  estadoEmailFuente: string | null;
 };
 
 function filaAContactoEscrito(f: {
@@ -4048,8 +4092,34 @@ function filaAContactoEscrito(f: {
   esPrincipal: number;
   esKeyDecisionMaker: number;
   fuente: string;
+  rolCliente: string | null;
+  estadoEmail: string | null;
+  estadoEmailFecha: string | null;
+  estadoEmailFuente: string | null;
 }): ContactoEscrito {
-  return { ...f, esPrincipal: f.esPrincipal === 1, esKeyDecisionMaker: f.esKeyDecisionMaker === 1 };
+  return {
+    ...f,
+    estadoEmail: f.estadoEmail as EstadoEmail | null,
+    esPrincipal: f.esPrincipal === 1,
+    esKeyDecisionMaker: f.esKeyDecisionMaker === 1,
+    rolCliente: rolesDeColumna(f.rolCliente),
+  };
+}
+
+// La columna guarda el conjunto en orden canonico separado por coma ('gerente,maneja_onepay'):
+// es lo unico que el CHECK de la 0034 acepta. Estas dos funciones son la unica traduccion entre
+// esa forma y la lista que ve el resto del codigo, para que nadie escriba un orden que la base
+// rechace.
+export function rolesAColumna(roles: readonly RolCliente[] | null | undefined): string | null {
+  if (!roles || roles.length === 0) return null;
+  const set = new Set(roles);
+  return ROLES_CLIENTE.filter((r) => set.has(r)).join(',');
+}
+
+export function rolesDeColumna(valor: string | null): RolCliente[] | null {
+  if (!valor) return null;
+  const partes = valor.split(',').filter((p): p is RolCliente => (ROLES_CLIENTE as readonly string[]).includes(p));
+  return partes.length > 0 ? partes : null;
 }
 
 const COLUMNAS_CONTACTO_ESCRITO = {
@@ -4066,6 +4136,10 @@ const COLUMNAS_CONTACTO_ESCRITO = {
   esPrincipal: contacto.esPrincipal,
   esKeyDecisionMaker: contacto.esKeyDecisionMaker,
   fuente: contacto.fuente,
+  rolCliente: contacto.rolCliente,
+  estadoEmail: contacto.estadoEmail,
+  estadoEmailFecha: contacto.estadoEmailFecha,
+  estadoEmailFuente: contacto.estadoEmailFuente,
 };
 
 // Todos los contactos de la empresa, releidos. Es lo que devuelven crearContacto y
@@ -4157,6 +4231,10 @@ const crearContactoSchema = z
     notas: z.string().trim().min(1).optional(),
     esPrincipal: z.boolean().optional(),
     esKdm: z.boolean().optional(),
+    rolCliente: z.array(z.enum(ROLES_CLIENTE)).min(1).optional(),
+    estadoEmail: z.enum(ESTADOS_EMAIL).optional(),
+    estadoEmailFecha: fechaDiaSchema.optional(),
+    estadoEmailFuente: z.string().trim().min(1).optional(),
     fuente: z.string().trim().min(1).optional(),
     forzar: z.boolean().optional(),
   })
@@ -4169,7 +4247,22 @@ const crearContactoSchema = z
           'nada por cadencia y ademas no tiene con que compararse contra los que ya existen.',
       });
     }
+    validarEstadoEmail(data, ctx);
   });
+
+// El estado del correo sin su procedencia no se puede auditar, y sin correo no hay de que
+// hablar. Mismas reglas al crear y al actualizar.
+function validarEstadoEmail(
+  data: { estadoEmail?: EstadoEmail | null; estadoEmailFecha?: string; estadoEmailFuente?: string },
+  ctx: z.RefinementCtx,
+): void {
+  if (data.estadoEmail && !data.estadoEmailFuente) {
+    ctx.addIssue({ code: 'custom', path: ['estadoEmailFuente'], message: 'estadoEmailFuente es obligatoria con estadoEmail (mailsuite, gmail, operador)' });
+  }
+  if (!data.estadoEmail && (data.estadoEmailFecha || data.estadoEmailFuente)) {
+    ctx.addIssue({ code: 'custom', path: ['estadoEmail'], message: 'estadoEmailFecha y estadoEmailFuente solo van junto con estadoEmail' });
+  }
+}
 export type CrearContactoInput = z.input<typeof crearContactoSchema>;
 
 export type CrearContactoResultado =
@@ -4229,6 +4322,10 @@ export function crearContacto(input: CrearContactoInput, idOrganizacion: number)
         notas: parsed.notas ?? null,
         esPrincipal: parsed.esPrincipal ? 1 : 0,
         esKeyDecisionMaker: parsed.esKdm ? 1 : 0,
+        rolCliente: rolesAColumna(parsed.rolCliente),
+        estadoEmail: parsed.estadoEmail ?? null,
+        estadoEmailFecha: parsed.estadoEmail ? (parsed.estadoEmailFecha ?? fechaBogotaISO()) : null,
+        estadoEmailFuente: parsed.estadoEmail ? parsed.estadoEmailFuente! : null,
         fuente: parsed.fuente ?? 'mcp',
       })
       .run();
@@ -4270,16 +4367,23 @@ const actualizarContactoSchema = z
     notas: z.string().trim().min(1).optional(),
     esPrincipal: z.boolean().optional(),
     esKdm: z.boolean().optional(),
+    // null BORRA el rol (vuelve a "nadie lo dijo"). Ausente no lo toca.
+    rolCliente: z.array(z.enum(ROLES_CLIENTE)).min(1).nullable().optional(),
+    // null BORRA el estado (vuelve a "nadie lo verifico") junto con su fecha y fuente.
+    estadoEmail: z.enum(ESTADOS_EMAIL).nullable().optional(),
+    estadoEmailFecha: fechaDiaSchema.optional(),
+    estadoEmailFuente: z.string().trim().min(1).optional(),
     forzar: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
-    const { idContacto: _id, forzar: _f, ...campos } = data;
+    validarEstadoEmail(data, ctx);
+    const { idContacto: _id, forzar: _f, estadoEmailFecha: _ef, estadoEmailFuente: _eu, ...campos } = data;
     if (Object.values(campos).every((v) => v === undefined)) {
       ctx.addIssue({
         code: 'custom',
         message:
           'actualizar_contacto requiere al menos un campo a cambiar (nombre, apellido, cargo, email, telefono, ' +
-          'linkedin, notas, esPrincipal, esKdm)',
+          'linkedin, notas, esPrincipal, esKdm, rolCliente, estadoEmail)',
       });
     }
   });
@@ -4338,6 +4442,23 @@ export function actualizarContacto(input: ActualizarContactoInput, idOrganizacio
     if (parsed.notas !== undefined) sets.notas = parsed.notas;
     if (parsed.esPrincipal !== undefined) sets.esPrincipal = parsed.esPrincipal ? 1 : 0;
     if (parsed.esKdm !== undefined) sets.esKeyDecisionMaker = parsed.esKdm ? 1 : 0;
+    if (parsed.rolCliente !== undefined) sets.rolCliente = rolesAColumna(parsed.rolCliente);
+    if (parsed.estadoEmail !== undefined) {
+      sets.estadoEmail = parsed.estadoEmail;
+      sets.estadoEmailFecha = parsed.estadoEmail ? (parsed.estadoEmailFecha ?? fechaBogotaISO()) : null;
+      sets.estadoEmailFuente = parsed.estadoEmail ? parsed.estadoEmailFuente! : null;
+    }
+    // Un correo NUEVO no hereda el veredicto del viejo: si cambia el email y no viene un estado,
+    // el estado vuelve a "nadie lo verifico". Dejar rebote_hard pegado a una direccion corregida
+    // la sacaria de los envios para siempre.
+    if (parsed.email !== undefined && parsed.estadoEmail === undefined) {
+      const previo = tx.select({ email: contacto.email }).from(contacto).where(eq(contacto.idContacto, parsed.idContacto)).get();
+      if ((previo?.email ?? '').trim().toLowerCase() !== parsed.email.trim().toLowerCase()) {
+        sets.estadoEmail = null;
+        sets.estadoEmailFecha = null;
+        sets.estadoEmailFuente = null;
+      }
+    }
 
     tx.update(contacto).set(sets).where(eq(contacto.idContacto, parsed.idContacto)).run();
 
@@ -5322,6 +5443,9 @@ export function empresasDeSegmento(def: DefinicionSegmento, idOrganizacion: numb
       categoria: empresaCategoriaView.categoria,
       usuarios: empresaUsuarios.usuariosEstimados,
       ciudad: empresa.ciudadPrincipal,
+      // 1 = la empresa no recibe nada masivo (migracion 0034). Sale en el segmento, MARCADA, y
+      // la inscripcion la salta: verla en la revision es la forma de saber por que no entro.
+      sinComunicacionesMasivas: empresa.sinComunicacionesMasivas,
     })
     .from(empresa)
     .leftJoin(empresaUsuarios, eq(empresaUsuarios.idEmpresa, empresa.idEmpresa))
@@ -6813,7 +6937,9 @@ export function inscribirCampana(idCampana: number, idOrganizacion: number): Res
   // excluida por empresa; ese "esta no va" nunca llega a inscripcion.
   const paraRevision = empresasParaRevision(camp.idSegmento, idOrganizacion);
   if (!paraRevision) throw new Error(`segmento ${camp.idSegmento} de la campana no existe`);
-  const empresas = paraRevision.filter((e) => !e.excluida);
+  // sin_comunicaciones_masivas (0034): la empresa no entra a ninguna campana, aunque el segmento
+  // la traiga. lanzar_campana las lista aparte (empresasSinComunicacionesDeCampana).
+  const empresas = paraRevision.filter((e) => !e.excluida && e.sinComunicacionesMasivas !== 1);
 
   const pasosCrudos = db
     .select({ orden: pasoCadencia.orden, canal: pasoCadencia.canal })
@@ -6848,7 +6974,7 @@ export function inscribirCampana(idCampana: number, idOrganizacion: number): Res
         idContacto: contacto.idContacto,
         esKeyDecisionMaker: contacto.esKeyDecisionMaker,
         esPrincipal: contacto.esPrincipal,
-        email: contacto.email,
+        email: EMAIL_ENVIABLE,
         telefono: contacto.telefono,
       })
       .from(contacto)
@@ -6928,7 +7054,7 @@ export function inscribirCampana(idCampana: number, idOrganizacion: number): Res
           idContacto: contacto.idContacto,
           esKeyDecisionMaker: contacto.esKeyDecisionMaker,
           esPrincipal: contacto.esPrincipal,
-          email: contacto.email,
+          email: EMAIL_ENVIABLE,
           telefono: contacto.telefono,
         })
         .from(contacto)
@@ -7051,7 +7177,7 @@ export function inscribirEmpresaEnCadencia(idEmpresa: string, idCampana: number)
         idContacto: contacto.idContacto,
         esKeyDecisionMaker: contacto.esKeyDecisionMaker,
         esPrincipal: contacto.esPrincipal,
-        email: contacto.email,
+        email: EMAIL_ENVIABLE,
         telefono: contacto.telefono,
       })
       .from(contacto)
@@ -7204,7 +7330,7 @@ export function previsualizarInscripcionCampana(idCampana: number, idOrganizacio
 
   const paraRevision = empresasParaRevision(camp.idSegmento, idOrganizacion);
   if (!paraRevision) return null;
-  const empresas = paraRevision.filter((e) => !e.excluida);
+  const empresas = paraRevision.filter((e) => !e.excluida && e.sinComunicacionesMasivas !== 1);
   if (empresas.length === 0) return [];
 
   const pasosCrudos = db
@@ -7225,7 +7351,7 @@ export function previsualizarInscripcionCampana(idCampana: number, idOrganizacio
       idContacto: contacto.idContacto,
       esKeyDecisionMaker: contacto.esKeyDecisionMaker,
       esPrincipal: contacto.esPrincipal,
-      email: contacto.email,
+      email: EMAIL_ENVIABLE,
       telefono: contacto.telefono,
       nombre: contacto.nombre,
       apellido: contacto.apellido,
@@ -8588,7 +8714,7 @@ export type EnvioProgramado = {
 
 export type ResultadoProgramar =
   | { ok: true; envio: EnvioProgramado }
-  | { ok: false; idPasoInscripcion: number; motivo: 'no_existe' | 'ya_salio' };
+  | { ok: false; idPasoInscripcion: number; motivo: 'no_existe' | 'ya_salio' | 'sin_comunicaciones_masivas' | 'email_rebote_hard' };
 
 export function aprobarYProgramarPaso(
   idPasoInscripcion: number,
@@ -8599,11 +8725,26 @@ export function aprobarYProgramarPaso(
 ): ResultadoProgramar {
   return db.transaction((tx) => {
     const actual = tx
-      .select({ estado: pasoInscripcion.estado })
+      .select({
+        estado: pasoInscripcion.estado,
+        canal: pasoInscripcion.canal,
+        sinComunicaciones: empresa.sinComunicacionesMasivas,
+        estadoEmail: contacto.estadoEmail,
+      })
       .from(pasoInscripcion)
+      .leftJoin(destinatario, eq(destinatario.idDestinatario, pasoInscripcion.idDestinatario))
+      .leftJoin(contacto, eq(contacto.idContacto, destinatario.idContacto))
+      .leftJoin(inscripcion, eq(inscripcion.idInscripcion, destinatario.idInscripcion))
+      .leftJoin(empresa, eq(empresa.idEmpresa, inscripcion.idEmpresa))
       .where(eq(pasoInscripcion.idPasoInscripcion, idPasoInscripcion))
       .get();
     if (!actual) return { ok: false as const, idPasoInscripcion, motivo: 'no_existe' as const };
+    // Customer success (0034): no se programa nada masivo a una empresa marcada, ni un correo a
+    // una direccion con rebote duro. Se rechaza el paso, no el lote.
+    if (actual.sinComunicaciones === 1) return { ok: false as const, idPasoInscripcion, motivo: 'sin_comunicaciones_masivas' as const };
+    if (actual.canal === 'correo' && actual.estadoEmail === 'rebote_hard') {
+      return { ok: false as const, idPasoInscripcion, motivo: 'email_rebote_hard' as const };
+    }
     // Reescribir el copy de algo que ya salio seria falsificar el registro de lo que se dijo.
     if (!['pendiente', 'fallo'].includes(actual.estado)) {
       return { ok: false as const, idPasoInscripcion, motivo: 'ya_salio' as const };
@@ -9099,6 +9240,14 @@ export function pasoInscripcionesPendientes(canal: Canal, ahora: string = new Da
   // Solo whatsapp. Correo ya tiene su compuerta por campana (aprobada_envio_gmail) y sumarle
   // una segunda cambiaria el comportamiento de un canal que nadie pidio cambiar.
   if (canal === 'whatsapp') condiciones.push(isNotNull(pasoInscripcion.aprobadoEn));
+
+  // COMPUERTA DE CUSTOMER SUCCESS (migracion 0034, 2026-12-11). Aca y no solo en las acciones
+  // del MCP: una empresa marcada sin_comunicaciones_masivas puede tener pasos materializados de
+  // antes de la marca, o entrar por cambiar_cadencia, y este es el unico punto por el que pasa
+  // todo lo que sale. El paso queda pendiente, no se borra: levantar la marca lo devuelve.
+  condiciones.push(eq(empresa.sinComunicacionesMasivas, 0));
+  // Un correo con rebote duro no se vuelve a intentar.
+  if (canal === 'correo') condiciones.push(sql`(${contacto.estadoEmail} IS NULL OR ${contacto.estadoEmail} <> 'rebote_hard')`);
 
   const filas = db
     .select({
@@ -15398,4 +15547,615 @@ export function coberturaGeografica(f: FiltroCobertura): ResultadoCobertura | Er
     ciegas,
     sinUbicacionEnNingunaZona: sinUbicacion?.n ?? 0,
   };
+}
+
+// =========================================================================================
+// Customer success (2026-12-11): estado de cliente, sin comunicaciones masivas, rol de cliente
+// y estado del email del contacto. Migraciones 0034 y 0035.
+// =========================================================================================
+
+export type EstadoClienteEscrito = {
+  idEmpresa: string;
+  nombre: string;
+  estadoCliente: EstadoCliente;
+  estadoClienteFecha: string | null;
+  estadoClienteFuente: string | null;
+  estadoClienteNota: string | null;
+  estadoClienteQuien: string | null;
+  sinComunicacionesMasivas: boolean;
+  sinComunicacionesMotivo: string | null;
+  sinComunicacionesFecha: string | null;
+  sinComunicacionesQuien: string | null;
+};
+
+const COLUMNAS_ESTADO_CLIENTE = {
+  idEmpresa: empresa.idEmpresa,
+  nombre: empresa.nombreOficial,
+  estadoCliente: empresa.estadoCliente,
+  estadoClienteFecha: empresa.estadoClienteFecha,
+  estadoClienteFuente: empresa.estadoClienteFuente,
+  estadoClienteNota: empresa.estadoClienteNota,
+  estadoClienteQuien: empresa.estadoClienteQuien,
+  sinComunicacionesMasivas: empresa.sinComunicacionesMasivas,
+  sinComunicacionesMotivo: empresa.sinComunicacionesMotivo,
+  sinComunicacionesFecha: empresa.sinComunicacionesFecha,
+  sinComunicacionesQuien: empresa.sinComunicacionesQuien,
+};
+
+function filaAEstadoCliente(f: {
+  idEmpresa: string;
+  nombre: string;
+  estadoCliente: string;
+  estadoClienteFecha: string | null;
+  estadoClienteFuente: string | null;
+  estadoClienteNota: string | null;
+  estadoClienteQuien: string | null;
+  sinComunicacionesMasivas: number;
+  sinComunicacionesMotivo: string | null;
+  sinComunicacionesFecha: string | null;
+  sinComunicacionesQuien: string | null;
+}): EstadoClienteEscrito {
+  return { ...f, estadoCliente: f.estadoCliente as EstadoCliente, sinComunicacionesMasivas: f.sinComunicacionesMasivas === 1 };
+}
+
+function leerEstadoCliente(lector: typeof db | Tx, idEmpresa: string): EstadoClienteEscrito {
+  const f = lector.select(COLUMNAS_ESTADO_CLIENTE).from(empresa).where(eq(empresa.idEmpresa, idEmpresa)).get();
+  if (!f) throw new Error(`La cuenta ${idEmpresa} no quedo escrita`);
+  return filaAEstadoCliente(f);
+}
+
+// Las tres razones por las que una cuenta no admite una escritura de customer success. Se juntan
+// TODAS antes de escribir nada: un lote de 100 que revienta en la fila 60 y deja 59 escritas es
+// exactamente el estado a medias que la transaccion existe para impedir.
+function problemasDeEmpresas(lector: typeof db | Tx, ids: string[], idOrganizacion: number): string[] {
+  const problemas: string[] = [];
+  const vistos = new Set<string>();
+  for (const id of ids) {
+    if (vistos.has(id)) {
+      problemas.push(`${id}: viene repetida en el lote`);
+      continue;
+    }
+    vistos.add(id);
+    const f = lector
+      .select({ org: empresa.organizacionActivaId, operaBajoId: empresa.operaBajoId })
+      .from(empresa)
+      .where(eq(empresa.idEmpresa, id))
+      .get();
+    if (!f) problemas.push(`${id}: no existe (buscar_empresa para resolver el id real)`);
+    else if (f.org !== idOrganizacion) problemas.push(`${id}: esta activa en la organizacion ${f.org}, no en ${idOrganizacion}`);
+    else if (f.operaBajoId) problemas.push(`${id}: es una identidad absorbida por ${f.operaBajoId}; se marca esa`);
+  }
+  return problemas;
+}
+
+const marcarEstadoClienteSchema = z.object({
+  empresas: z
+    .array(z.object({ idEmpresa: z.string().trim().min(1), nota: z.string().trim().min(1).optional() }))
+    .min(1)
+    .max(300),
+  estado: z.enum(ESTADOS_CLIENTE),
+  // El dia del hecho (cuando empezo a operar, cuando se fue). Default hoy Bogota.
+  fecha: fechaDiaSchema.optional(),
+  fuente: z.string().trim().min(1),
+  quien: z.string().trim().min(1),
+  // Nota comun del lote. La de cada empresa le gana.
+  nota: z.string().trim().min(1).optional(),
+});
+export type MarcarEstadoClienteInput = z.input<typeof marcarEstadoClienteSchema>;
+
+export type TransicionEstadoCliente = {
+  id: number;
+  estadoAnterior: string | null;
+  estadoNuevo: string;
+  fecha: string;
+  fuente: string;
+  nota: string | null;
+  quien: string;
+  registradoEn: string;
+};
+
+export type MarcarEstadoClienteResultado = {
+  estado: EstadoCliente;
+  pedidas: number;
+  cambiadas: number;
+  sinCambio: number;
+  empresas: { idEmpresa: string; antes: EstadoCliente; releida: EstadoClienteEscrito; transicion: TransicionEstadoCliente | null }[];
+  // Conteo de TODA la organizacion por estado, releido despues de escribir.
+  conteoPorEstado: Record<EstadoCliente, number>;
+  // Ruta del respaldo VACUUM INTO tomado antes de un lote grande. null en lotes chicos.
+  respaldo: string | null;
+};
+
+// Desde cuantas empresas un lote toma respaldo antes de escribir. Uno o dos dictados al dia no
+// justifican copiar la base entera; una carga de cartera si.
+const LOTE_CON_RESPALDO = 10;
+
+export function conteoEstadoCliente(idOrganizacion: number, lector: typeof db | Tx = db): Record<EstadoCliente, number> {
+  const filas = lector
+    .select({ estado: empresa.estadoCliente, n: sql<number>`count(*)` })
+    .from(empresa)
+    .where(and(eq(empresa.organizacionActivaId, idOrganizacion), EMPRESA_VIVA))
+    .groupBy(empresa.estadoCliente)
+    .all();
+  const out = Object.fromEntries(ESTADOS_CLIENTE.map((e) => [e, 0])) as Record<EstadoCliente, number>;
+  for (const f of filas) out[f.estado as EstadoCliente] = f.n;
+  return out;
+}
+
+// Fija el estado de cliente de un lote de empresas en UNA transaccion: o quedan todas, o no queda
+// ninguna. Una empresa que ya esta en ese estado no se toca (sinCambio) y no deja fila de
+// historial, asi que repetir el mismo lote es idempotente.
+export function marcarEstadoCliente(input: MarcarEstadoClienteInput, idOrganizacion: number): MarcarEstadoClienteResultado {
+  const parsed = marcarEstadoClienteSchema.parse(input);
+  const instante = new Date().toISOString();
+  const fecha = parsed.fecha ?? fechaBogotaISO();
+  const respaldo = parsed.empresas.length >= LOTE_CON_RESPALDO ? respaldarBaseAntesDeEscribir('estado-cliente') : null;
+
+  return db.transaction((tx) => {
+    const problemas = problemasDeEmpresas(tx, parsed.empresas.map((e) => e.idEmpresa), idOrganizacion);
+    if (problemas.length > 0) {
+      throw new Error(`marcar_estado_cliente: no se escribio nada. ${problemas.length} problema(s): ${problemas.join(' | ')}`);
+    }
+
+    const salida: MarcarEstadoClienteResultado['empresas'] = [];
+    for (const item of parsed.empresas) {
+      const antes = leerEstadoCliente(tx, item.idEmpresa);
+      if (antes.estadoCliente === parsed.estado) {
+        salida.push({ idEmpresa: item.idEmpresa, antes: antes.estadoCliente, releida: antes, transicion: null });
+        continue;
+      }
+      const nota = item.nota ?? parsed.nota ?? null;
+      tx.update(empresa)
+        .set({
+          estadoCliente: parsed.estado,
+          estadoClienteFecha: fecha,
+          estadoClienteFuente: parsed.fuente,
+          estadoClienteNota: nota,
+          estadoClienteQuien: parsed.quien,
+          updatedAt: sql`datetime('now')`,
+        })
+        .where(eq(empresa.idEmpresa, item.idEmpresa))
+        .run();
+      const ins = tx
+        .insert(empresaEstadoClienteHistorial)
+        .values({
+          idEmpresa: item.idEmpresa,
+          estadoAnterior: antes.estadoCliente,
+          estadoNuevo: parsed.estado,
+          fecha,
+          fuente: parsed.fuente,
+          nota,
+          quien: parsed.quien,
+          registradoEn: instante,
+          idOrganizacion,
+        })
+        .run();
+      tx.insert(syncCambios)
+        .values({
+          fecha: instante,
+          corrida: 'cockpit',
+          fuente: 'cockpit',
+          entidad: 'empresa',
+          idRegistro: item.idEmpresa,
+          accion: 'update',
+          detalle: `estado cliente: ${antes.estadoCliente} -> ${parsed.estado} (${fecha}) | fuente ${parsed.fuente} | lo dijo ${parsed.quien}${nota ? ` | ${nota}` : ''}`,
+        })
+        .run();
+      const transicion = tx
+        .select()
+        .from(empresaEstadoClienteHistorial)
+        .where(eq(empresaEstadoClienteHistorial.id, Number(ins.lastInsertRowid)))
+        .get()!;
+      salida.push({
+        idEmpresa: item.idEmpresa,
+        antes: antes.estadoCliente,
+        releida: leerEstadoCliente(tx, item.idEmpresa),
+        transicion: {
+          id: transicion.id,
+          estadoAnterior: transicion.estadoAnterior,
+          estadoNuevo: transicion.estadoNuevo,
+          fecha: transicion.fecha,
+          fuente: transicion.fuente,
+          nota: transicion.nota,
+          quien: transicion.quien,
+          registradoEn: transicion.registradoEn,
+        },
+      });
+    }
+
+    return {
+      estado: parsed.estado,
+      pedidas: parsed.empresas.length,
+      cambiadas: salida.filter((s) => s.transicion).length,
+      sinCambio: salida.filter((s) => !s.transicion).length,
+      empresas: salida,
+      conteoPorEstado: conteoEstadoCliente(idOrganizacion, tx),
+      respaldo,
+    };
+  });
+}
+
+export function historialEstadoCliente(idEmpresa: string, lector: typeof db | Tx = db): TransicionEstadoCliente[] {
+  return lector
+    .select({
+      id: empresaEstadoClienteHistorial.id,
+      estadoAnterior: empresaEstadoClienteHistorial.estadoAnterior,
+      estadoNuevo: empresaEstadoClienteHistorial.estadoNuevo,
+      fecha: empresaEstadoClienteHistorial.fecha,
+      fuente: empresaEstadoClienteHistorial.fuente,
+      nota: empresaEstadoClienteHistorial.nota,
+      quien: empresaEstadoClienteHistorial.quien,
+      registradoEn: empresaEstadoClienteHistorial.registradoEn,
+    })
+    .from(empresaEstadoClienteHistorial)
+    .where(eq(empresaEstadoClienteHistorial.idEmpresa, idEmpresa))
+    .orderBy(empresaEstadoClienteHistorial.registradoEn, empresaEstadoClienteHistorial.id)
+    .all();
+}
+
+const marcarSinComunicacionesSchema = z
+  .object({
+    idsEmpresa: z.array(z.string().trim().min(1)).min(1).max(300),
+    // true marca, false LEVANTA la marca (y limpia motivo, fecha y quien).
+    activa: z.boolean(),
+    motivo: z.string().trim().min(1).optional(),
+    quien: z.string().trim().min(1),
+  })
+  .superRefine((d, ctx) => {
+    if (d.activa && !d.motivo) {
+      ctx.addIssue({ code: 'custom', path: ['motivo'], message: 'motivo es obligatorio al marcar: una exclusion sin porque nadie se atreve a levantarla' });
+    }
+  });
+export type MarcarSinComunicacionesInput = z.input<typeof marcarSinComunicacionesSchema>;
+
+export type MarcarSinComunicacionesResultado = {
+  activa: boolean;
+  pedidas: number;
+  cambiadas: number;
+  sinCambio: number;
+  empresas: { idEmpresa: string; antes: boolean; releida: EstadoClienteEscrito }[];
+  totalMarcadas: number;
+};
+
+export function marcarSinComunicaciones(input: MarcarSinComunicacionesInput, idOrganizacion: number): MarcarSinComunicacionesResultado {
+  const parsed = marcarSinComunicacionesSchema.parse(input);
+  const instante = new Date().toISOString();
+  const hoy = fechaBogotaISO();
+
+  return db.transaction((tx) => {
+    const problemas = problemasDeEmpresas(tx, parsed.idsEmpresa, idOrganizacion);
+    if (problemas.length > 0) {
+      throw new Error(`marcar_sin_comunicaciones: no se escribio nada. ${problemas.length} problema(s): ${problemas.join(' | ')}`);
+    }
+    const salida: MarcarSinComunicacionesResultado['empresas'] = [];
+    let cambiadas = 0;
+    for (const id of parsed.idsEmpresa) {
+      const antes = leerEstadoCliente(tx, id);
+      const mismo = antes.sinComunicacionesMasivas === parsed.activa && (!parsed.activa || antes.sinComunicacionesMotivo === parsed.motivo);
+      if (!mismo) {
+        cambiadas += 1;
+        tx.update(empresa)
+          .set({
+            sinComunicacionesMasivas: parsed.activa ? 1 : 0,
+            sinComunicacionesMotivo: parsed.activa ? parsed.motivo! : null,
+            // Si ya estaba marcada y solo cambia el motivo, la fecha original se conserva.
+            sinComunicacionesFecha: parsed.activa ? (antes.sinComunicacionesMasivas ? (antes.sinComunicacionesFecha ?? hoy) : hoy) : null,
+            sinComunicacionesQuien: parsed.activa ? parsed.quien : null,
+            updatedAt: sql`datetime('now')`,
+          })
+          .where(eq(empresa.idEmpresa, id))
+          .run();
+        tx.insert(syncCambios)
+          .values({
+            fecha: instante,
+            corrida: 'cockpit',
+            fuente: 'cockpit',
+            entidad: 'empresa',
+            idRegistro: id,
+            accion: 'update',
+            detalle: `sin comunicaciones masivas: ${antes.sinComunicacionesMasivas ? 'si' : 'no'} -> ${parsed.activa ? 'si' : 'no'} | lo dijo ${parsed.quien}${parsed.motivo ? ` | ${parsed.motivo}` : ''}`,
+          })
+          .run();
+      }
+      salida.push({ idEmpresa: id, antes: antes.sinComunicacionesMasivas, releida: leerEstadoCliente(tx, id) });
+    }
+    const total = tx
+      .select({ n: sql<number>`count(*)` })
+      .from(empresa)
+      .where(and(eq(empresa.organizacionActivaId, idOrganizacion), eq(empresa.sinComunicacionesMasivas, 1)))
+      .get();
+    return {
+      activa: parsed.activa,
+      pedidas: parsed.idsEmpresa.length,
+      cambiadas,
+      sinCambio: parsed.idsEmpresa.length - cambiadas,
+      empresas: salida,
+      totalMarcadas: total?.n ?? 0,
+    };
+  });
+}
+
+// --- lectura: la cartera por estado de cliente ------------------------------------------
+
+const clientesSchema = z.object({
+  estados: z.array(z.enum(ESTADOS_CLIENTE)).min(1).optional(),
+  soloSinGerente: z.boolean().optional(),
+  soloSinComunicaciones: z.boolean().optional(),
+  idEmpresa: z.string().trim().min(1).optional(),
+});
+export type ClientesInput = z.input<typeof clientesSchema>;
+
+export type ContactoDeCliente = Pick<
+  ContactoEscrito,
+  'idContacto' | 'nombre' | 'apellido' | 'cargo' | 'email' | 'telefono' | 'rolCliente' | 'estadoEmail' | 'esPrincipal'
+>;
+
+export type EmpresaCliente = EstadoClienteEscrito & {
+  owner: string | null;
+  estadoNotion: string | null;
+  tieneGerente: boolean;
+  contactos: {
+    gerente: ContactoDeCliente[];
+    manejaOnepay: ContactoDeCliente[];
+    equipo: ContactoDeCliente[];
+    sinRol: ContactoDeCliente[];
+  };
+};
+
+export type ClientesResultado = {
+  estados: EstadoCliente[];
+  soloSinGerente: boolean;
+  soloSinComunicaciones: boolean;
+  conteoPorEstado: Record<EstadoCliente, number>;
+  total: number;
+  sinGerente: number;
+  empresas: EmpresaCliente[];
+};
+
+export function clientes(input: ClientesInput, idOrganizacion: number): ClientesResultado {
+  const parsed = clientesSchema.parse(input);
+  const estados = parsed.estados ?? [...ESTADOS_CARTERA];
+  const condiciones = [eq(empresa.organizacionActivaId, idOrganizacion), EMPRESA_VIVA, inArray(empresa.estadoCliente, estados)];
+  if (parsed.soloSinComunicaciones) condiciones.push(eq(empresa.sinComunicacionesMasivas, 1));
+  if (parsed.idEmpresa) condiciones.push(eq(empresa.idEmpresa, parsed.idEmpresa));
+
+  const filas = db
+    .select({ ...COLUMNAS_ESTADO_CLIENTE, owner: empresa.owner, estadoNotion: empresa.estadoNotion })
+    .from(empresa)
+    .where(and(...condiciones))
+    .orderBy(empresa.estadoCliente, empresa.nombreOficial)
+    .all();
+
+  const porEmpresa = new Map<string, ContactoDeCliente[]>();
+  if (filas.length > 0) {
+    const cs = db
+      .select(COLUMNAS_CONTACTO_ESCRITO)
+      .from(contacto)
+      .where(inArray(contacto.idEmpresa, filas.map((f) => f.idEmpresa)))
+      .orderBy(contacto.idContacto)
+      .all()
+      .map(filaAContactoEscrito);
+    for (const c of cs) {
+      const lista = porEmpresa.get(c.idEmpresa) ?? [];
+      lista.push({
+        idContacto: c.idContacto,
+        nombre: c.nombre,
+        apellido: c.apellido,
+        cargo: c.cargo,
+        email: c.email,
+        telefono: c.telefono,
+        rolCliente: c.rolCliente,
+        estadoEmail: c.estadoEmail,
+        esPrincipal: c.esPrincipal,
+      });
+      porEmpresa.set(c.idEmpresa, lista);
+    }
+  }
+
+  let empresas: EmpresaCliente[] = filas.map((f) => {
+    const { owner, estadoNotion, ...resto } = f;
+    const cs = porEmpresa.get(f.idEmpresa) ?? [];
+    // Una persona con dos papeles sale en los dos grupos: es lo que pregunta quien busca "con
+    // quien hablo de OnePay" y "quien decide".
+    const con = (r: RolCliente) => cs.filter((c) => c.rolCliente?.includes(r));
+    const gerente = con('gerente');
+    return {
+      ...filaAEstadoCliente(resto),
+      owner,
+      estadoNotion,
+      tieneGerente: gerente.length > 0,
+      contactos: { gerente, manejaOnepay: con('maneja_onepay'), equipo: con('equipo'), sinRol: cs.filter((c) => !c.rolCliente) },
+    };
+  });
+  const sinGerente = empresas.filter((e) => !e.tieneGerente).length;
+  if (parsed.soloSinGerente) empresas = empresas.filter((e) => !e.tieneGerente);
+
+  return {
+    estados,
+    soloSinGerente: parsed.soloSinGerente ?? false,
+    soloSinComunicaciones: parsed.soloSinComunicaciones ?? false,
+    conteoPorEstado: conteoEstadoCliente(idOrganizacion),
+    total: empresas.length,
+    sinGerente,
+    empresas,
+  };
+}
+
+// --- backfill desde notas: rol de cliente y estado del email ----------------------------
+//
+// La carga de contactos de clientes deja el dato en `notas` como texto:
+//   "rol: gerente" | "rol: maneja_onepay" | "rol: equipo" | "rol: gerente; tambien maneja_onepay"
+//   "email rebotado (hard) Mailsuite 2026-12-02" | "email rebotado (soft) Mailsuite 2026-12-02, revisar"
+// Esto lo pasa a las columnas. Idempotente: lo que ya coincide no se toca, y lo que ya tiene un
+// valor DISTINTO tampoco (se reporta como conflicto): pisar un campo con contenido no es un
+// backfill, es una decision.
+
+export type LecturaNotas = {
+  roles: RolCliente[] | null;
+  // true cuando la nota dice "rol:" pero no trae ningun rol reconocible.
+  rolIlegible: boolean;
+  estadoEmail: EstadoEmail | null;
+  estadoEmailFecha: string | null;
+  estadoEmailFuente: string | null;
+};
+
+export function leerMarcasDeNotas(notas: string | null): LecturaNotas {
+  const out: LecturaNotas = { roles: null, rolIlegible: false, estadoEmail: null, estadoEmailFecha: null, estadoEmailFuente: null };
+  if (!notas) return out;
+  const rol = /^\s*rol\s*:\s*([^\n]*)/i.exec(notas);
+  if (rol) {
+    const encontrados = [...rol[1].toLowerCase().matchAll(/\b(gerente|maneja_onepay|equipo)\b/g)].map((m) => m[1] as RolCliente);
+    if (encontrados.length > 0) out.roles = ROLES_CLIENTE.filter((r) => encontrados.includes(r));
+    else out.rolIlegible = true;
+  }
+  const rebote = /email\s+rebotado\s*\(\s*(hard|soft)\s*\)\s*([A-Za-z][\w-]*)?\s*(\d{4}-\d{2}-\d{2})?/i.exec(notas);
+  if (rebote) {
+    out.estadoEmail = rebote[1].toLowerCase() === 'hard' ? 'rebote_hard' : 'rebote_soft';
+    out.estadoEmailFuente = rebote[2] ? rebote[2].toLowerCase() : 'notas';
+    out.estadoEmailFecha = rebote[3] ?? null;
+  }
+  return out;
+}
+
+const backfillSchema = z.object({ confirmar: z.boolean().optional() });
+export type BackfillMarcasContactoInput = z.input<typeof backfillSchema>;
+
+type CambioBackfill = { idContacto: number; idEmpresa: string; nombre: string | null; antes: string | null; despues: string };
+type ConflictoBackfill = { idContacto: number; idEmpresa: string; nombre: string | null; enColumna: string; enNotas: string };
+
+export type BackfillMarcasContactoResultado = {
+  confirmado: boolean;
+  contactosConMarca: number;
+  rol: { aEscribir: CambioBackfill[]; yaCoinciden: number; conflictos: ConflictoBackfill[]; ilegibles: { idContacto: number; notas: string }[] };
+  email: { aEscribir: CambioBackfill[]; yaCoinciden: number; conflictos: ConflictoBackfill[] };
+  // Solo con confirmar:true. Releido de la base despues de escribir.
+  releidos: ContactoEscrito[];
+  // Respaldo VACUUM INTO tomado antes de escribir. null en seco.
+  respaldo: string | null;
+  nota: string;
+};
+
+export function backfillMarcasContacto(input: BackfillMarcasContactoInput): BackfillMarcasContactoResultado {
+  const parsed = backfillSchema.parse(input);
+  const respaldo = parsed.confirmar === true ? respaldarBaseAntesDeEscribir('backfill-contacto') : null;
+  return db.transaction((tx) => {
+    const candidatos = tx
+      .select(COLUMNAS_CONTACTO_ESCRITO)
+      .from(contacto)
+      .where(or(sql`lower(${contacto.notas}) like '%rol:%'`, sql`lower(${contacto.notas}) like '%email rebotado%'`))
+      .orderBy(contacto.idContacto)
+      .all()
+      .map(filaAContactoEscrito);
+
+    const rol: BackfillMarcasContactoResultado['rol'] = { aEscribir: [], yaCoinciden: 0, conflictos: [], ilegibles: [] };
+    const email: BackfillMarcasContactoResultado['email'] = { aEscribir: [], yaCoinciden: 0, conflictos: [] };
+    const escribir = new Map<number, Record<string, unknown>>();
+    let conMarca = 0;
+
+    for (const c of candidatos) {
+      const l = leerMarcasDeNotas(c.notas);
+      if (!l.roles && !l.rolIlegible && !l.estadoEmail) continue;
+      conMarca += 1;
+      if (l.rolIlegible) rol.ilegibles.push({ idContacto: c.idContacto, notas: c.notas ?? '' });
+      if (l.roles) {
+        const nuevo = rolesAColumna(l.roles)!;
+        const actual = rolesAColumna(c.rolCliente);
+        if (actual === nuevo) rol.yaCoinciden += 1;
+        else if (actual) rol.conflictos.push({ idContacto: c.idContacto, idEmpresa: c.idEmpresa, nombre: c.nombre, enColumna: actual, enNotas: nuevo });
+        else {
+          rol.aEscribir.push({ idContacto: c.idContacto, idEmpresa: c.idEmpresa, nombre: c.nombre, antes: null, despues: nuevo });
+          escribir.set(c.idContacto, { ...(escribir.get(c.idContacto) ?? {}), rolCliente: nuevo });
+        }
+      }
+      if (l.estadoEmail) {
+        if (c.estadoEmail === l.estadoEmail) email.yaCoinciden += 1;
+        else if (c.estadoEmail) email.conflictos.push({ idContacto: c.idContacto, idEmpresa: c.idEmpresa, nombre: c.nombre, enColumna: c.estadoEmail, enNotas: l.estadoEmail });
+        else {
+          email.aEscribir.push({ idContacto: c.idContacto, idEmpresa: c.idEmpresa, nombre: c.nombre, antes: null, despues: l.estadoEmail });
+          escribir.set(c.idContacto, {
+            ...(escribir.get(c.idContacto) ?? {}),
+            estadoEmail: l.estadoEmail,
+            estadoEmailFecha: l.estadoEmailFecha,
+            estadoEmailFuente: l.estadoEmailFuente,
+          });
+        }
+      }
+    }
+
+    const releidos: ContactoEscrito[] = [];
+    if (parsed.confirmar === true && escribir.size > 0) {
+      const ahora = new Date().toISOString();
+      for (const [idContacto, sets] of escribir) {
+        tx.update(contacto).set(sets).where(eq(contacto.idContacto, idContacto)).run();
+        tx.insert(syncCambios)
+          .values({
+            fecha: ahora,
+            corrida: 'cockpit',
+            fuente: 'cockpit',
+            entidad: 'contacto',
+            idRegistro: String(idContacto),
+            accion: 'update',
+            detalle: `backfill desde notas: ${Object.entries(sets).map(([k, v]) => `${k}=${v}`).join(', ')}`,
+          })
+          .run();
+        releidos.push(leerContactoEscrito(tx, idContacto));
+      }
+    }
+
+    return {
+      confirmado: parsed.confirmar === true,
+      contactosConMarca: conMarca,
+      rol,
+      email,
+      releidos,
+      respaldo,
+      nota:
+        parsed.confirmar === true
+          ? `Escrito y releido: ${releidos.length} contacto(s). Los conflictos NO se tocaron; se resuelven uno a uno con actualizar_contacto.`
+          : 'En seco: no se escribio nada. Con confirmar:true escribe lo de aEscribir. Correrlo dos veces no cambia nada la segunda.',
+    };
+  });
+}
+
+// --- compuertas de envio ------------------------------------------------------------------
+
+// Las empresas de un segmento de campana que quedan fuera por sin_comunicaciones_masivas. Es lo
+// que lanzar_campana reporta como saltadas.
+export function empresasSinComunicacionesDeCampana(idCampana: number, idOrganizacion: number): { idEmpresa: string; empresa: string; motivo: string | null }[] {
+  const camp = db.select({ idSegmento: campana.idSegmento }).from(campana).where(eq(campana.idCampana, idCampana)).get();
+  if (!camp) return [];
+  const filas = empresasParaRevision(camp.idSegmento, idOrganizacion) ?? [];
+  const ids = filas.filter((f) => !f.excluida && f.sinComunicacionesMasivas === 1).map((f) => f.id);
+  if (ids.length === 0) return [];
+  return db
+    .select({ idEmpresa: empresa.idEmpresa, empresa: empresa.nombreOficial, motivo: empresa.sinComunicacionesMotivo })
+    .from(empresa)
+    .where(inArray(empresa.idEmpresa, ids))
+    .all();
+}
+
+// Los contactos de las empresas de una campana cuyo correo reboto duro: no reciben correo.
+export function contactosReboteHardDeCampana(idCampana: number, idOrganizacion: number): { idContacto: number; idEmpresa: string; email: string | null }[] {
+  const camp = db.select({ idSegmento: campana.idSegmento }).from(campana).where(eq(campana.idCampana, idCampana)).get();
+  if (!camp) return [];
+  const filas = empresasParaRevision(camp.idSegmento, idOrganizacion) ?? [];
+  const ids = filas.filter((f) => !f.excluida && f.sinComunicacionesMasivas !== 1).map((f) => f.id);
+  if (ids.length === 0) return [];
+  return db
+    .select({ idContacto: contacto.idContacto, idEmpresa: contacto.idEmpresa, email: contacto.email })
+    .from(contacto)
+    .where(and(inArray(contacto.idEmpresa, ids), eq(contacto.estadoEmail, 'rebote_hard')))
+    .all();
+}
+
+// De una lista de direcciones, las que algun contacto tiene marcadas rebote_hard.
+export function emailsConReboteHard(emails: string[]): { email: string; idContacto: number; idEmpresa: string; fecha: string | null; fuente: string | null }[] {
+  const buscados = [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))];
+  if (buscados.length === 0) return [];
+  return db
+    .select({ email: contacto.email, idContacto: contacto.idContacto, idEmpresa: contacto.idEmpresa, fecha: contacto.estadoEmailFecha, fuente: contacto.estadoEmailFuente })
+    .from(contacto)
+    .where(and(eq(contacto.estadoEmail, 'rebote_hard'), inArray(sql`lower(trim(${contacto.email}))`, buscados)))
+    .all()
+    .map((f) => ({ ...f, email: (f.email ?? '').trim().toLowerCase() }));
 }
