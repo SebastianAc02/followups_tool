@@ -16004,7 +16004,18 @@ export function leerMarcasDeNotas(notas: string | null): LecturaNotas {
   if (!notas) return out;
   const rol = /^\s*rol\s*:\s*([^\n]*)/i.exec(notas);
   if (rol) {
-    const encontrados = [...rol[1].toLowerCase().matchAll(/\b(gerente|maneja_onepay|equipo)\b/g)].map((m) => m[1] as RolCliente);
+    // Solo cuenta el valor inmediato de "rol:", hasta el primer punto o punto y coma. Lo que viene
+    // despues es texto libre ("probable gerente segun analisis previo", "gerente de la empresa aun
+    // en duda") y NO es rol. Unica continuacion valida: "; tambien <rol>".
+    const extraer = (s: string) =>
+      [...s.toLowerCase().matchAll(/\b(gerente|maneja_onepay|equipo)\b/g)].map((m) => m[1] as RolCliente);
+    const [primero, ...resto] = rol[1].split('.')[0].split(';');
+    const encontrados = extraer(primero);
+    for (const seg of resto) {
+      const tambien = /^\s*tambi[eé]n\s+(.*)$/i.exec(seg);
+      if (!tambien) break;
+      encontrados.push(...extraer(tambien[1]));
+    }
     if (encontrados.length > 0) out.roles = ROLES_CLIENTE.filter((r) => encontrados.includes(r));
     else out.rolIlegible = true;
   }

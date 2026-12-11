@@ -276,6 +276,35 @@ test('leerMarcasDeNotas reconoce los formatos de la carga', () => {
   assert.equal(s.estadoEmail, 'rebote_soft');
 });
 
+test('leerMarcasDeNotas: "gerente" en texto libre despues del rol no cuenta (notas reales de la carga)', () => {
+  // contacto 38
+  assert.deepEqual(
+    repo.leerMarcasDeNotas('rol: equipo. fuente: plataforma 2026-12-11. probable gerente según análisis previo, sin confirmar. CC 88030657.').roles,
+    ['equipo'],
+  );
+  // contacto 85
+  assert.deepEqual(
+    repo.leerMarcasDeNotas('rol: equipo. fuente: plataforma 2026-12-11. gerente de la empresa aún en duda').roles,
+    ['equipo'],
+  );
+  // contacto 87
+  assert.deepEqual(
+    repo.leerMarcasDeNotas('rol: equipo. fuente: plataforma 2026-12-11. probable gerente según análisis previo, sin confirmar').roles,
+    ['equipo'],
+  );
+  // contacto 93
+  assert.deepEqual(
+    repo.leerMarcasDeNotas('rol: equipo. fuente: plataforma 2026-12-11. sin comunicaciones masivas. probable gerente según análisis previo, sin confirmar').roles,
+    ['equipo'],
+  );
+  assert.deepEqual(
+    repo.leerMarcasDeNotas('rol: gerente. fuente: Sebastián 2026-12-11; datos de contacto de la plataforma 2026-12-11').roles,
+    ['gerente'],
+  );
+  assert.deepEqual(repo.leerMarcasDeNotas('rol: gerente; tambien maneja_onepay. fuente: plataforma').roles, ['gerente', 'maneja_onepay']);
+  assert.deepEqual(repo.leerMarcasDeNotas('rol: equipo; Owner gerente probable').roles, ['equipo']);
+});
+
 test('backfill_marcas_contacto: seco por default, escribe con confirmar, idempotente y no pisa', () => {
   seedEmpresa('cs-bf');
   const a = seedContacto('cs-bf', { notas: 'rol: gerente; tambien maneja_onepay' });
