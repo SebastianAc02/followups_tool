@@ -10,6 +10,7 @@ import { crearDbPrueba } from './test-helpers.ts';
 
 const dbPath = crearDbPrueba();
 process.env.ISPS_DB_PATH = dbPath;
+process.env.WHATSAPP_CAPTURA_INSTANCIAS = 'linea-1,linea-check';
 
 const {
   guardarMensajeEntrante,
@@ -103,37 +104,37 @@ test('un saliente a otro contacto de una cuenta ya abierta no es apertura', () =
   assert.equal(fila('out-4')?.es_apertura, 0);
 });
 
-// PRIVACIDAD: la linea del operador es personal y de trabajo a la vez, asi que un saliente a
-// un numero que no es contacto de ninguna cuenta NO se guarda. El filtro vive en el tipo:
-// guardarMensajeSaliente exige un idContacto y no acepta null, asi que un caller que se
-// olvide de filtrar no compila. Este test fija que la tabla no tenga NINGUN saliente huerfano,
-// que es lo que habria que poder afirmar mirando produccion.
-test('la tabla no acepta un saliente sin cuenta: no hay huerfanos', () => {
-  const db = raw();
-  const n = (db.prepare(`SELECT count(*) n FROM mensaje_whatsapp WHERE direccion='saliente' AND id_contacto IS NULL`).get() as { n: number })
-    .n;
-  db.close();
-  assert.equal(n, 0);
-});
-
-// PRIVACIDAD del entrante (2026-07-26, decision del operador): la fila se escribe igual porque
-// ES el mecanismo de idempotencia del webhook, pero sin texto y sin telefono. Un numero que no
-// es contacto de ninguna cuenta es, por descarte, alguien de la vida privada del operador.
-test('un entrante de un numero desconocido se registra sin texto y sin telefono', () => {
-  const r = guardarMensajeEntrante(
-    { ...salienteBase, telefono: '573999999999', texto: 'oye llegaste bien a la casa?', mensajeId: 'in-privado', fecha: '2026-07-27T22:00:00.000Z' },
+// CAPTURA TOTAL (2026-12-21, revierte el filtro de privacidad del 2026-07-26): el saliente a un
+// numero que no es contacto de ninguna cuenta SE GUARDA, con id_contacto NULL. Lo unico que no
+// puede pasar es que se marque como apertura: sin cuenta no hay de que ser el primero.
+test('un saliente sin cuenta se guarda con id_contacto NULL y nunca es apertura', () => {
+  const r = guardarMensajeSaliente(
+    { ...salienteBase, telefono: '573159876543', texto: 'nos vemos a las 7', mensajeId: 'out-sin-cuenta', fecha: '2026-07-27T21:00:00.000Z' },
     null,
   );
-  assert.equal(r, 'insertado', 'la fila entra: sin ella cada reintento reprocesaria el mensaje');
+  assert.equal(r, 'insertado');
+  const f = fila('out-sin-cuenta');
+  assert.equal(f?.id_contacto, null);
+  assert.equal(f?.es_apertura, 0);
+  assert.equal(f?.texto, 'nos vemos a las 7');
+});
 
-  const f = fila('in-privado');
-  assert.equal(f?.texto, null, 'el contenido no se guarda');
+// CAPTURA TOTAL del entrante: el texto y el telefono se guardan aunque el numero no sea de
+// ninguna cuenta (antes quedaban en NULL por privacidad).
+test('un entrante de un numero desconocido se registra CON texto y telefono', () => {
+  const r = guardarMensajeEntrante(
+    { ...salienteBase, telefono: '573999999999', texto: 'oye llegaste bien?', mensajeId: 'in-desconocido', fecha: '2026-07-27T22:00:00.000Z' },
+    null,
+  );
+  assert.equal(r, 'insertado');
+  const f = fila('in-desconocido');
+  assert.equal(f?.texto, 'oye llegaste bien?');
   assert.equal(f?.id_contacto, null);
 
   const db = raw();
-  const tel = db.prepare(`SELECT telefono FROM mensaje_whatsapp WHERE mensaje_id='in-privado'`).get() as { telefono: string | null };
+  const tel = db.prepare(`SELECT telefono FROM mensaje_whatsapp WHERE mensaje_id='in-desconocido'`).get() as { telefono: string | null };
   db.close();
-  assert.equal(tel.telefono, null, 'ni de quien venia');
+  assert.equal(tel.telefono, '573999999999');
 });
 
 // Contable sin ser identificable: se puede decir cuantos entraron de numeros desconocidos sin

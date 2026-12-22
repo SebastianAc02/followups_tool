@@ -1,4 +1,5 @@
 import { estadosDeCanales } from './canal-estado.ts';
+import { capturaPermitida, instanciasCaptura } from '../core/captura-whatsapp.ts';
 import type { CuentaParaTanda } from '../core/tandas.ts';
 import type { ToqueParaAgotamiento } from '../core/agotamiento.ts';
 import {
@@ -53,6 +54,8 @@ import {
   eventoTracking,
   notificacionRespuesta,
   mensajeWhatsapp,
+  lidTelefono,
+  whatsappDescarte,
   lineaWhatsapp,
   empresaEstadoHistorial,
   empresaEstadoSnapshot,
@@ -78,6 +81,7 @@ import { renderizarCopy } from '../core/render-copy';
 import type { CampanaConSecuencia, DestinatarioResuelto } from '../core/tracking';
 import {
   normalizarTelefono,
+  resolverPorUltimos10,
   type MensajeEntrante,
   type MensajeSaliente,
   type ContactoMatch,
@@ -10365,9 +10369,33 @@ export function candidatosContactoConTelefono(): (ContactoMatch & { telefono: st
     .all();
 }
 
+// Columnas de captura total que comparten el entrante, el saliente y el backfill. Un solo lugar
+// para que las tres rutas escriban lo mismo (2026-12-21).
+type CapturaMensaje = Pick<
+  MensajeEntrante,
+  'remoteJid' | 'tipo' | 'esGrupo' | 'participante' | 'pushName' | 'metadatos'
+>;
+function columnasCaptura(m: CapturaMensaje) {
+  return {
+    remoteJid: m.remoteJid ?? null,
+    tipo: m.tipo ?? null,
+    esGrupo: m.esGrupo ? 1 : 0,
+    participante: m.participante ?? null,
+    pushName: m.pushName ?? null,
+    metadatos: m.metadatos ? JSON.stringify(m.metadatos) : null,
+  };
+}
+
 // Idempotencia + auditoria del inbound. Search-first sobre mensaje_id (UNIQUE), mismo
 // idioma que guardarEventoTracking: 'duplicado' si el webhook reintenta el mismo mensaje.
 // idContacto es el match ya resuelto (null si el numero es desconocido, igual se guarda).
+//
+// CAPTURA TOTAL (2026-12-21, decision del operador): se guarda siempre el texto, el telefono
+// y todo lo demas, haya o no contacto matcheado. Reemplaza la regla de privacidad del
+// 2026-07-26 (fila con texto y telefono en NULL cuando no habia match). La linea es personal y
+// de trabajo a la vez, y el operador quiere releer cualquier hilo, incluidos los de numeros
+// que todavia no son contacto de ninguna cuenta. El unico dato que sigue sin inventarse es el
+// telefono de un @lid que Evolution no tradujo: queda NULL y el remote_jid identifica el hilo.
 export function guardarMensajeEntrante(mensaje: MensajeEntrante, idContacto: number | null): 'insertado' | 'duplicado' {
   const existente = db
     .select({ id: mensajeWhatsapp.id })
@@ -10376,32 +10404,24 @@ export function guardarMensajeEntrante(mensaje: MensajeEntrante, idContacto: num
     .get();
   if (existente) return 'duplicado';
 
+  // Fuera de la lista de captura se mantiene la regla de privacidad del 2026-07-26: sin contacto
+  // se guarda la fila (es la idempotencia del webhook) sin texto ni telefono, y sin metadatos.
+  const amplia = capturaPermitida(mensaje.referenciaProveedor);
+  const conContenido = amplia || idContacto !== null;
+
   db.insert(mensajeWhatsapp)
     .values({
       mensajeId: mensaje.mensajeId,
       referenciaProveedor: mensaje.referenciaProveedor,
-      // PRIVACIDAD (2026-07-26): sin contacto matcheado, el contenido NO se guarda. La linea
-      // del operador es personal y de trabajo a la vez, y un numero que no es contacto de
-      // ninguna cuenta es, por descarte, alguien de su vida privada. La fila SI se escribe,
-      // con texto y telefono en null.
-      //
-      // Por que la fila y no un `return` temprano: esta insercion ES el mecanismo de
-      // idempotencia del webhook. procesarRespuestaEntrante llama aca ANTES de cualquier otro
-      // efecto y corta si vuelve 'duplicado' (mensaje_id es UNIQUE), asi que no escribir la
-      // fila haria que cada reintento de Evolution reprocesara el mensaje desde cero. Se
-      // conserva lo que hace falta para no repetir trabajo (mensaje_id, linea, fecha) y se
-      // tira lo que identifica a la persona y lo que dijo.
-      //
-      // Queda contable "entraron N mensajes de numeros desconocidos" sin decir de quien ni
-      // que decian, que es exactamente lo que se necesita saber de ellos.
-      telefono: idContacto === null ? null : mensaje.telefono,
-      texto: idContacto === null ? null : mensaje.texto,
+      telefono: conContenido ? mensaje.telefono : null,
+      texto: conContenido ? mensaje.texto : null,
       idContacto,
       fecha: mensaje.fecha,
       createdAt: new Date().toISOString(),
       // Explicito aunque el DEFAULT de la columna diga lo mismo: el default existe para las
       // filas viejas de la migracion, no para que un insert nuevo deje la direccion al azar.
       direccion: 'entrante',
+      ...(amplia ? columnasCaptura(mensaje) : {}),
     })
     .run();
   return 'insertado';
@@ -10409,21 +10429,24 @@ export function guardarMensajeEntrante(mensaje: MensajeEntrante, idContacto: num
 
 // Lo que SALE por la linea (2026-07-26). Misma tabla y mismo mensaje_id UNIQUE que el
 // entrante: el webhook de Evolution reintenta, y ese UNIQUE es lo unico que impide que un
-// reintento meta el mismo mensaje dos veces. Search-first + UNIQUE, igual que el entrante,
-// que es lo que ya se probo contra reintentos reales.
+// reintento meta el mismo mensaje dos veces.
 //
-// PRIVACIDAD (bloqueante, 2026-07-26): `idContacto` es OBLIGATORIO y no acepta null. La linea
-// de WhatsApp del operador es personal y de trabajo a la vez, asi que guardar todo lo que sale
-// meteria conversaciones privadas en una base comercial. El filtro es por DESTINATARIO: si el
-// numero no corresponde a un contacto de una empresa de la base, el mensaje no llega hasta
-// aca. Se expresa en el TIPO y no en un `if` del caller a proposito -- un caller que se olvide
-// del filtro no compila, en vez de guardar la conversacion con la familia y que se note
-// despues. Quien descarta no puede loguear el texto (ver el route del webhook).
+// CAPTURA TOTAL (2026-12-21): `idContacto` ahora acepta null. Antes era obligatorio a
+// proposito (privacidad: un saliente a un numero que no era contacto se descartaba y quien se
+// olvidara del filtro no compilaba). El operador pidio guardar todo, asi que el saliente a un
+// numero sin cuenta entra con id_contacto NULL; la linea de abajo sigue protegiendo lo que
+// importa: un saliente sin contacto NUNCA es apertura (sin cuenta no hay de que ser el primero).
 //
 // esApertura sale de una sola pregunta: ¿existe alguna fila previa de ESTE hilo? El hilo se
 // mide por EMPRESA, no por contacto: escribirle al gerente despues de haberle escrito al
 // tecnico de la misma cuenta no es abrir la conversacion, es seguirla por otra puerta.
-export function guardarMensajeSaliente(mensaje: MensajeSaliente, idContacto: number): 'insertado' | 'duplicado' {
+export function guardarMensajeSaliente(
+  mensaje: MensajeSaliente,
+  idContacto: number | null,
+): 'insertado' | 'duplicado' | 'no_permitido' {
+  const amplia = capturaPermitida(mensaje.referenciaProveedor);
+  // Fuera de la lista, un saliente sin contacto no se guarda (privacidad, 2026-07-26).
+  if (!amplia && idContacto === null) return 'no_permitido';
   const existente = db
     .select({ id: mensajeWhatsapp.id })
     .from(mensajeWhatsapp)
@@ -10441,10 +10464,199 @@ export function guardarMensajeSaliente(mensaje: MensajeSaliente, idContacto: num
       fecha: mensaje.fecha,
       createdAt: new Date().toISOString(),
       direccion: 'saliente',
-      esApertura: esPrimerMensajeDelHilo(idContacto) ? 1 : 0,
+      esApertura: idContacto !== null && esPrimerMensajeDelHilo(idContacto) ? 1 : 0,
+      ...(amplia ? columnasCaptura(mensaje) : {}),
     })
     .run();
   return 'insertado';
+}
+
+// ── @lid -> telefono (2026-12-21) ─────────────────────────────────────────────────────────
+// Guarda el par que trae un payload (key.remoteJidAlt / senderPn) y, en la misma llamada,
+// corrige hacia atras todo mensaje de ese lid que haya quedado sin telefono y sin contacto.
+// Idempotente: repetir el mismo par no cambia nada. Devuelve cuantos mensajes se reconciliaron.
+export function guardarLidTelefono(lid: string, telefono: string, fuente: string): number {
+  const tel = normalizarTelefono(telefono);
+  if (!lid.endsWith('@lid') || !tel) return 0;
+  db.insert(lidTelefono)
+    .values({ lid, telefono: tel, fuente, createdAt: new Date().toISOString() })
+    .onConflictDoNothing()
+    .run();
+  return reconciliarMensajesPorLid(lid, tel);
+}
+
+export function telefonoDeLid(lid: string): string | null {
+  const fila = db.select({ telefono: lidTelefono.telefono }).from(lidTelefono).where(eq(lidTelefono.lid, lid)).get();
+  return fila?.telefono ?? null;
+}
+
+// Rellena telefono (y contacto, si el numero ya es de una cuenta) en los mensajes de un lid
+// que se guardaron antes de conocer el telefono. NO dispara efectos de cadencia: cortar una
+// secuencia por un mensaje de hace dias seria actuar sobre un hecho viejo; eso queda para el
+// proximo mensaje en vivo, que ya llega resuelto.
+function reconciliarMensajesPorLid(lid: string, telefono: string): number {
+  const pendientes = db
+    .select({ id: mensajeWhatsapp.id, idContacto: mensajeWhatsapp.idContacto })
+    .from(mensajeWhatsapp)
+    .where(
+      and(
+        eq(mensajeWhatsapp.remoteJid, lid),
+        isNull(mensajeWhatsapp.telefono),
+        inArray(mensajeWhatsapp.referenciaProveedor, instanciasCaptura()),
+      ),
+    )
+    .all();
+  if (pendientes.length === 0) return 0;
+  const match = resolverPorUltimos10(candidatosContactoConTelefono(), telefono);
+  for (const f of pendientes) {
+    db.update(mensajeWhatsapp)
+      .set({ telefono, ...(match && f.idContacto === null ? { idContacto: match.idContacto } : {}) })
+      .where(eq(mensajeWhatsapp.id, f.id))
+      .run();
+  }
+  return pendientes.length;
+}
+
+// Completa el telefono de un mensaje parseado: si el payload trajo el par lid/telefono lo
+// guarda (y reconcilia lo anterior); si no, lo busca en lo que ya se aprendio. Un mensaje que
+// no es @lid pasa intacto.
+export function completarTelefonoPorLid<T extends { lid?: string | null; telefono: string | null; fuenteTelefono?: string | null }>(
+  mensaje: T,
+): T {
+  if (!mensaje.lid) return mensaje;
+  if (mensaje.telefono) {
+    guardarLidTelefono(mensaje.lid, mensaje.telefono, mensaje.fuenteTelefono ?? 'remoteJidAlt');
+    return mensaje;
+  }
+  const conocido = telefonoDeLid(mensaje.lid);
+  return conocido ? { ...mensaje, telefono: conocido, fuenteTelefono: 'lid_telefono' } : mensaje;
+}
+
+// ── Backfill desde el Postgres de Evolution (2026-12-21) ───────────────────────────────
+// Inserta un mensaje historico. Difiere de guardarMensajeEntrante/Saliente en una cosa: NUNCA
+// marca es_apertura. "Apertura" significa "el primer mensaje que la herramienta vio en el hilo"
+// y un backfill inserta mensajes viejos DESPUES de los vivos, asi que calcularla aca marcaria
+// como apertura un mensaje cualquiera segun el orden de la carga.
+export function guardarMensajeBackfill(
+  direccion: 'entrante' | 'saliente',
+  mensaje: MensajeEntrante,
+  idContacto: number | null,
+): 'insertado' | 'duplicado' | 'no_permitido' {
+  if (!capturaPermitida(mensaje.referenciaProveedor)) return 'no_permitido';
+  const r = db
+    .insert(mensajeWhatsapp)
+    .values({
+      mensajeId: mensaje.mensajeId,
+      referenciaProveedor: mensaje.referenciaProveedor,
+      telefono: mensaje.telefono,
+      texto: mensaje.texto,
+      idContacto,
+      fecha: mensaje.fecha,
+      createdAt: new Date().toISOString(),
+      direccion,
+      esApertura: 0,
+      ...columnasCaptura(mensaje),
+    })
+    .onConflictDoNothing({ target: mensajeWhatsapp.mensajeId })
+    .run();
+  return r.changes > 0 ? 'insertado' : 'duplicado';
+}
+
+// Completa una fila que ya existia (las 267 de antes de la captura total): agrega lo que no
+// tenia (jid, tipo, metadatos...) y rellena SOLO los huecos de texto, telefono y contacto. Nunca
+// pisa un dato que ya esta. Devuelve true si cambio algo.
+export function enriquecerMensajeWhatsapp(mensaje: MensajeEntrante, idContacto: number | null): boolean {
+  if (!capturaPermitida(mensaje.referenciaProveedor)) return false;
+  const fila = db.select().from(mensajeWhatsapp).where(eq(mensajeWhatsapp.mensajeId, mensaje.mensajeId)).get();
+  if (!fila) return false;
+  const cambios: Partial<typeof mensajeWhatsapp.$inferInsert> = {};
+  const cap = columnasCaptura(mensaje);
+  if (fila.remoteJid === null && cap.remoteJid) Object.assign(cambios, cap);
+  if (fila.texto === null && mensaje.texto !== null) cambios.texto = mensaje.texto;
+  if (fila.telefono === null && mensaje.telefono !== null) cambios.telefono = mensaje.telefono;
+  if (fila.idContacto === null && idContacto !== null) cambios.idContacto = idContacto;
+  if (Object.keys(cambios).length === 0) return false;
+  db.update(mensajeWhatsapp).set(cambios).where(eq(mensajeWhatsapp.id, fila.id)).run();
+  return true;
+}
+
+// ids ya guardados, para el dry-run del backfill y para decidir insertar vs enriquecer.
+export function idsMensajesWhatsapp(): Map<string, { sinJid: boolean }> {
+  const filas = db
+    .select({ mensajeId: mensajeWhatsapp.mensajeId, remoteJid: mensajeWhatsapp.remoteJid })
+    .from(mensajeWhatsapp)
+    .all();
+  return new Map(filas.map((f) => [f.mensajeId, { sinJid: f.remoteJid === null }]));
+}
+
+// ── Edicion y borrado (MESSAGES_EDITED / MESSAGES_DELETE) ─────────────────────────────────
+// Ninguno borra contenido: el operador quiere releer. La edicion conserva el texto original la
+// primera vez; el borrado solo marca la fila.
+export function marcarMensajeEditado(mensajeId: string, textoNuevo: string | null, fecha: string): 'editado' | 'no_encontrado' {
+  const fila = db
+    .select({ id: mensajeWhatsapp.id, texto: mensajeWhatsapp.texto, textoOriginal: mensajeWhatsapp.textoOriginal })
+    .from(mensajeWhatsapp)
+    .where(eq(mensajeWhatsapp.mensajeId, mensajeId))
+    .get();
+  if (!fila) return 'no_encontrado';
+  db.update(mensajeWhatsapp)
+    .set({
+      textoOriginal: fila.textoOriginal ?? fila.texto,
+      ...(textoNuevo !== null ? { texto: textoNuevo } : {}),
+      editadoEn: fecha,
+    })
+    .where(eq(mensajeWhatsapp.id, fila.id))
+    .run();
+  return 'editado';
+}
+
+export function marcarMensajeEliminado(mensajeId: string, fecha: string): 'eliminado' | 'no_encontrado' {
+  const r = db
+    .update(mensajeWhatsapp)
+    .set({ eliminadoEn: fecha })
+    .where(eq(mensajeWhatsapp.mensajeId, mensajeId))
+    .run();
+  return r.changes > 0 ? 'eliminado' : 'no_encontrado';
+}
+
+// ── Descartes del webhook (item 6) ────────────────────────────────────────────────────────
+// Nunca guarda texto ni telefono. El `error` es el mensaje de la excepcion (los de este
+// camino no contienen el cuerpo del mensaje; se recorta por si acaso).
+export type MotivoDescarteWhatsapp = 'error_guardando' | 'payload_no_reconocido';
+export function registrarDescarteWhatsapp(d: {
+  referenciaProveedor: string | null;
+  evento: string | null;
+  mensajeId: string | null;
+  motivo: MotivoDescarteWhatsapp;
+  error?: string | null;
+}): void {
+  db.insert(whatsappDescarte)
+    .values({
+      fecha: new Date().toISOString(),
+      referenciaProveedor: d.referenciaProveedor,
+      evento: d.evento,
+      mensajeId: d.mensajeId,
+      motivo: d.motivo,
+      error: d.error ? d.error.slice(0, 300) : null,
+    })
+    .run();
+}
+
+// Contador para la alerta: cuantos mensajes se descartaron desde `desdeIso`, por motivo.
+export function contarDescartesWhatsapp(desdeIso: string): { total: number; porMotivo: Record<string, number> } {
+  const filas = db
+    .select({ motivo: whatsappDescarte.motivo, n: sql<number>`count(*)` })
+    .from(whatsappDescarte)
+    .where(gt(whatsappDescarte.fecha, desdeIso))
+    .groupBy(whatsappDescarte.motivo)
+    .all();
+  const porMotivo: Record<string, number> = {};
+  let total = 0;
+  for (const f of filas) {
+    porMotivo[f.motivo] = f.n;
+    total += f.n;
+  }
+  return { total, porMotivo };
 }
 
 // ¿La cuenta de este contacto no tiene NINGUN mensaje de WhatsApp guardado todavia, en
@@ -10531,6 +10743,321 @@ export function aperturasWhatsapp(opts: { desde?: string; hasta?: string } = {})
   });
 }
 
+// --- chat_whatsapp (LECTURA, 2026-12-21) ---------------------------------------------------
+// Lee un hilo SIN exigir empresa: por telefono, remote_jid o nombre (push_name), o busca una
+// palabra en todos los mensajes. Existe porque un chat
+// con alguien sin cuenta, un grupo o un @lid sin telefono resuelto no se podia releer.
+// SOLO LECTURA: nada de esto escribe.
+export type ChatWhatsappClave = { telefono?: string; remoteJid?: string; nombre?: string };
+export type ChatWhatsappOpts = {
+  instancia: string;
+  desde?: string; // YYYY-MM-DD, dia de Bogota, incluido
+  hasta?: string; // YYYY-MM-DD, dia de Bogota, incluido
+  contiene?: string; // filtra el hilo a los mensajes que contienen este texto
+  pagina: number; // 1-based
+  limite: number;
+  orden: 'asc' | 'desc'; // de que lado se pagina; dentro de la pagina siempre sale cronologico
+};
+
+const OFFSET_BOGOTA_HORAS = 5; // Colombia no tiene horario de verano
+
+// Limites del dia de Bogota como instantes UTC ISO, comparables como texto con mensaje.fecha.
+function limiteDiaBogota(dia: string, sumarDiasN: number): string {
+  const [y, m, d] = dia.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + sumarDiasN, OFFSET_BOGOTA_HORAS, 0, 0)).toISOString();
+}
+
+const FORMATO_BOGOTA_COMPLETO = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Bogota',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+export function fechaHoraBogota(iso: string | null): string | null {
+  if (!iso) return null;
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) return null;
+  const p = Object.fromEntries(FORMATO_BOGOTA_COMPLETO.formatToParts(t).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+}
+
+function escaparLike(s: string): string {
+  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+export type ChatWhatsappResuelto = {
+  jids: string[];
+  telefonos: string[];
+  lidsSinTelefono: string[];
+  candidatos: { remoteJid: string | null; telefono: string | null; pushName: string | null; mensajes: number; ultimo: string | null }[];
+  ambiguo: boolean;
+};
+
+// Convierte la clave del usuario en el conjunto de identidades del hilo: un mismo chat puede
+// vivir bajo un @lid y bajo un @s.whatsapp.net a la vez, y se unen via lid_telefono.
+export function resolverChatWhatsapp(clave: ChatWhatsappClave, instancia: string): ChatWhatsappResuelto {
+  const jids = new Set<string>();
+  const telefonos = new Set<string>();
+  const lidsSinTelefono = new Set<string>();
+  let candidatos: ChatWhatsappResuelto['candidatos'] = [];
+  let ambiguo = false;
+
+  const agregarTelefono = (digitos: string) => {
+    if (!digitos) return;
+    telefonos.add(digitos);
+    // Todo lid ya aprendido para ese telefono es el mismo chat.
+    const lids = db.select({ lid: lidTelefono.lid }).from(lidTelefono).where(eq(lidTelefono.telefono, digitos)).all();
+    for (const l of lids) jids.add(l.lid);
+  };
+
+  if (clave.remoteJid) {
+    const jid = clave.remoteJid.trim();
+    jids.add(jid);
+    if (jid.endsWith('@lid')) {
+      const tel = telefonoDeLid(jid);
+      if (tel) agregarTelefono(tel);
+      else lidsSinTelefono.add(jid);
+    } else if (jid.endsWith('@s.whatsapp.net')) {
+      agregarTelefono(normalizarTelefonoMsg(jid.split('@')[0]));
+    }
+  }
+
+  if (clave.telefono) {
+    const tel = normalizarTelefonoMsg(clave.telefono);
+    if (tel) {
+      // Menos de 11 digitos: pudo llegar sin indicativo de pais, se acepta por sufijo.
+      const exacto = tel.length >= 11;
+      const filas = db
+        .selectDistinct({ telefono: mensajeWhatsapp.telefono })
+        .from(mensajeWhatsapp)
+        .where(
+          and(
+            eq(mensajeWhatsapp.referenciaProveedor, instancia),
+            isNotNull(mensajeWhatsapp.telefono),
+            exacto ? eq(mensajeWhatsapp.telefono, tel) : sql`${mensajeWhatsapp.telefono} LIKE ${'%' + escaparLike(tel)} ESCAPE '\\'`,
+          ),
+        )
+        .all();
+      for (const f of filas) if (f.telefono) agregarTelefono(f.telefono);
+      if (filas.length === 0) agregarTelefono(tel);
+      jids.add(`${tel}@s.whatsapp.net`);
+    }
+  }
+
+  if (clave.nombre) {
+    const q = '%' + escaparLike(clave.nombre.trim().toLowerCase()) + '%';
+    const filas = db
+      .select({
+        remoteJid: mensajeWhatsapp.remoteJid,
+        telefono: mensajeWhatsapp.telefono,
+        pushName: sql<string | null>`max(${mensajeWhatsapp.pushName})`,
+        mensajes: sql<number>`count(*)`,
+        ultimo: sql<string | null>`max(${mensajeWhatsapp.fecha})`,
+      })
+      .from(mensajeWhatsapp)
+      .where(
+        and(
+          eq(mensajeWhatsapp.referenciaProveedor, instancia),
+          sql`lower(${mensajeWhatsapp.pushName}) LIKE ${q} ESCAPE '\\'`,
+          // En un grupo push_name es el del remitente, no el nombre del grupo: el grupo se
+          // lee por su remote_jid, no por el nombre de quien escribio en el.
+          eq(mensajeWhatsapp.esGrupo, 0),
+        ),
+      )
+      .groupBy(sql`coalesce(${mensajeWhatsapp.remoteJid}, ${mensajeWhatsapp.telefono})`)
+      .orderBy(desc(sql`max(${mensajeWhatsapp.fecha})`))
+      .all();
+    candidatos = filas;
+    // Un mismo contacto puede aparecer como @lid y como telefono: se unen por lid_telefono.
+    const unicos = new Set<string>();
+    for (const f of filas) {
+      const tel = f.telefono ?? (f.remoteJid?.endsWith('@lid') ? telefonoDeLid(f.remoteJid) : null);
+      unicos.add(tel ?? f.remoteJid ?? '?');
+    }
+    if (unicos.size === 1) {
+      for (const f of filas) {
+        if (f.remoteJid) jids.add(f.remoteJid);
+        if (f.telefono) agregarTelefono(f.telefono);
+        else if (f.remoteJid?.endsWith('@lid')) {
+          const tel = telefonoDeLid(f.remoteJid);
+          if (tel) agregarTelefono(tel);
+          else lidsSinTelefono.add(f.remoteJid);
+        }
+      }
+    } else if (unicos.size > 1) {
+      ambiguo = true;
+    }
+  }
+
+  return { jids: [...jids], telefonos: [...telefonos], lidsSinTelefono: [...lidsSinTelefono], candidatos, ambiguo };
+}
+
+function normalizarTelefonoMsg(t: string): string {
+  return t.replace(/\D/g, '');
+}
+
+export function chatWhatsappLeer(clave: ChatWhatsappClave, opts: ChatWhatsappOpts) {
+  const res = resolverChatWhatsapp(clave, opts.instancia);
+  const base = {
+    instancia: opts.instancia,
+    resuelto: { remoteJids: res.jids, telefonos: res.telefonos, lidsSinTelefonoResuelto: res.lidsSinTelefono },
+    candidatos: res.candidatos,
+    ambiguo: res.ambiguo,
+  };
+  const vacio = { ...base, total: 0, mensajes: [] as ChatWhatsappMensaje[] };
+  if (res.ambiguo || (res.jids.length === 0 && res.telefonos.length === 0)) return vacio;
+
+  const identidad = or(
+    res.jids.length ? inArray(mensajeWhatsapp.remoteJid, res.jids) : undefined,
+    res.telefonos.length ? inArray(mensajeWhatsapp.telefono, res.telefonos) : undefined,
+  );
+  const condiciones: (SQL | undefined)[] = [eq(mensajeWhatsapp.referenciaProveedor, opts.instancia), identidad];
+  if (opts.desde) condiciones.push(sql`${mensajeWhatsapp.fecha} >= ${limiteDiaBogota(opts.desde, 0)}`);
+  if (opts.hasta) condiciones.push(sql`${mensajeWhatsapp.fecha} < ${limiteDiaBogota(opts.hasta, 1)}`);
+  if (opts.contiene) {
+    const q = '%' + escaparLike(opts.contiene.toLowerCase()) + '%';
+    condiciones.push(
+      sql`(lower(${mensajeWhatsapp.texto}) LIKE ${q} ESCAPE '\\' OR lower(${mensajeWhatsapp.textoOriginal}) LIKE ${q} ESCAPE '\\' OR lower(${mensajeWhatsapp.metadatos}) LIKE ${q} ESCAPE '\\')`,
+    );
+  }
+  const filtro = and(...condiciones);
+
+  const total = db.select({ n: sql<number>`count(*)` }).from(mensajeWhatsapp).where(filtro).get()?.n ?? 0;
+  const filas = db
+    .select()
+    .from(mensajeWhatsapp)
+    .where(filtro)
+    .orderBy(opts.orden === 'asc' ? asc(mensajeWhatsapp.fecha) : desc(mensajeWhatsapp.fecha), opts.orden === 'asc' ? asc(mensajeWhatsapp.id) : desc(mensajeWhatsapp.id))
+    .limit(opts.limite)
+    .offset((opts.pagina - 1) * opts.limite)
+    .all();
+  if (opts.orden === 'desc') filas.reverse();
+
+  const mensajes: ChatWhatsappMensaje[] = filas.map((f) => {
+    let metadatos: unknown = null;
+    if (f.metadatos) {
+      try {
+        metadatos = JSON.parse(f.metadatos);
+      } catch {
+        metadatos = f.metadatos;
+      }
+    }
+    const caption =
+      metadatos && typeof metadatos === 'object' && 'caption' in metadatos ? String((metadatos as { caption?: unknown }).caption ?? '') || null : null;
+    return {
+      mensajeId: f.mensajeId,
+      direccion: f.direccion,
+      fechaUtc: f.fecha,
+      fechaBogota: fechaHoraBogota(f.fecha),
+      tipo: f.tipo,
+      texto: f.texto ?? caption,
+      esCaption: f.texto == null && caption != null,
+      participante: f.esGrupo === 1 ? f.participante : null,
+      esGrupo: f.esGrupo === 1,
+      remoteJid: f.remoteJid,
+      telefono: f.telefono,
+      pushName: f.pushName,
+      editado: f.editadoEn != null,
+      editadoEn: f.editadoEn,
+      textoOriginal: f.textoOriginal,
+      eliminado: f.eliminadoEn != null,
+      eliminadoEn: f.eliminadoEn,
+      metadatos,
+    };
+  });
+  return { ...base, total, mensajes };
+}
+
+export type ChatWhatsappMensaje = {
+  mensajeId: string;
+  direccion: string;
+  fechaUtc: string | null;
+  fechaBogota: string | null;
+  tipo: string | null;
+  texto: string | null;
+  esCaption: boolean;
+  participante: string | null;
+  esGrupo: boolean;
+  remoteJid: string | null;
+  telefono: string | null;
+  pushName: string | null;
+  editado: boolean;
+  editadoEn: string | null;
+  textoOriginal: string | null;
+  eliminado: boolean;
+  eliminadoEn: string | null;
+  metadatos: unknown;
+};
+
+// Busca una palabra en todos los mensajes guardados y devuelve los CHATS donde aparece.
+export function chatWhatsappBuscar(texto: string, opts: { instancia: string; desde?: string; hasta?: string; limiteChats: number }) {
+  const q = '%' + escaparLike(texto.toLowerCase()) + '%';
+  const condiciones: (SQL | undefined)[] = [
+    eq(mensajeWhatsapp.referenciaProveedor, opts.instancia),
+    sql`(lower(${mensajeWhatsapp.texto}) LIKE ${q} ESCAPE '\\' OR lower(${mensajeWhatsapp.textoOriginal}) LIKE ${q} ESCAPE '\\' OR lower(${mensajeWhatsapp.metadatos}) LIKE ${q} ESCAPE '\\')`,
+  ];
+  if (opts.desde) condiciones.push(sql`${mensajeWhatsapp.fecha} >= ${limiteDiaBogota(opts.desde, 0)}`);
+  if (opts.hasta) condiciones.push(sql`${mensajeWhatsapp.fecha} < ${limiteDiaBogota(opts.hasta, 1)}`);
+  const filtro = and(...condiciones);
+
+  const filas = db
+    .select({
+      remoteJid: mensajeWhatsapp.remoteJid,
+      telefono: mensajeWhatsapp.telefono,
+      esGrupo: mensajeWhatsapp.esGrupo,
+      texto: mensajeWhatsapp.texto,
+      textoOriginal: mensajeWhatsapp.textoOriginal,
+      metadatos: mensajeWhatsapp.metadatos,
+      direccion: mensajeWhatsapp.direccion,
+      pushName: mensajeWhatsapp.pushName,
+      fecha: mensajeWhatsapp.fecha,
+    })
+    .from(mensajeWhatsapp)
+    .where(filtro)
+    .orderBy(desc(mensajeWhatsapp.fecha))
+    .all();
+
+  // Un chat = un @lid y su telefono son la misma persona: se agrupa por telefono si se conoce.
+  const chats = new Map<
+    string,
+    {
+      remoteJid: string | null;
+      telefono: string | null;
+      esGrupo: boolean;
+      pushName: string | null;
+      coincidencias: number;
+      ultimaCoincidencia: string | null;
+      fragmentos: { fechaBogota: string | null; direccion: string; fragmento: string }[];
+    }
+  >();
+  const needle = texto.toLowerCase();
+  for (const f of filas) {
+    const tel = f.telefono ?? (f.remoteJid?.endsWith('@lid') ? telefonoDeLid(f.remoteJid) : null);
+    const clave = f.esGrupo === 1 ? (f.remoteJid ?? '?') : (tel ?? f.remoteJid ?? '?');
+    let c = chats.get(clave);
+    if (!c) {
+      c = { remoteJid: f.remoteJid, telefono: tel, esGrupo: f.esGrupo === 1, pushName: null, coincidencias: 0, ultimaCoincidencia: f.fecha, fragmentos: [] };
+      chats.set(clave, c);
+    }
+    c.coincidencias += 1;
+    if (!c.pushName && f.pushName && f.esGrupo !== 1) c.pushName = f.pushName;
+    if (c.fragmentos.length < 3) {
+      const fuente = [f.texto, f.textoOriginal, f.metadatos].find((s) => s && s.toLowerCase().includes(needle)) ?? '';
+      const i = fuente.toLowerCase().indexOf(needle);
+      const ini = Math.max(0, i - 40);
+      const frag = (ini > 0 ? '…' : '') + fuente.slice(ini, i + needle.length + 60) + (i + needle.length + 60 < fuente.length ? '…' : '');
+      c.fragmentos.push({ fechaBogota: fechaHoraBogota(f.fecha), direccion: f.direccion, fragmento: frag });
+    }
+  }
+  const todos = [...chats.values()];
+  return { totalChats: todos.length, chats: todos.slice(0, opts.limiteChats) };
+}
+
 // Paso "recibir" del dialogo de prueba (tarea 8): busca el mensaje entrante mas
 // reciente de una linea DESPUES de que se abrio el dialogo (`desde`), para no mostrar
 // un mensaje viejo como si fuera la prueba en curso. left join a contacto (nullable:
@@ -10558,6 +11085,12 @@ export function mensajeWhatsappMasRecienteDesde(referenciaProveedor: string, des
         // inbound. Sin este filtro, el boton "Ya me escribio, verificar" daria por buena la
         // prueba mostrando el mensaje que acabamos de mandar nosotros.
         eq(mensajeWhatsapp.direccion, 'entrante'),
+        // Captura total (2026-12-21): los grupos tambien se guardan y no son "la respuesta de
+        // prueba".
+        eq(mensajeWhatsapp.esGrupo, 0),
+        // Con la captura total un desconocido ya tiene texto y telefono. Esta lectura la ve la UI
+        // de lineas, asi que sigue mostrando solo mensajes de contactos, como antes.
+        isNotNull(mensajeWhatsapp.idContacto),
       ),
     )
     .orderBy(desc(mensajeWhatsapp.createdAt))

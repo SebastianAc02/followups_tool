@@ -57,6 +57,7 @@ import {
   cambiosDesdeTool,
   actividadTool,
   aperturasWhatsappTool,
+  chatWhatsappTool,
   enviosProgramadosTool,
   programarEnviosTool,
   colaTool,
@@ -114,6 +115,7 @@ export const TOOLS_LECTURA = [
   'aperturas_whatsapp',
   'buscar_empresa',
   'cambios_desde',
+  'chat_whatsapp',
   'clientes',
   'cobertura_geografica',
   'cola',
@@ -2149,6 +2151,44 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
     },
     async ({ desde, hasta, owner, ejecutadoPor, idOrganizacion }) => {
       const resultado = actividadTool({ desde, hasta, owner, ejecutadoPor, idOrganizacion });
+      return { content: [{ type: 'text', text: JSON.stringify(resultado, null, 2) }] };
+    },
+  );
+
+  // Hilo de WhatsApp sin cuenta: telefono, remote_jid o nombre, o buscar una palabra.
+  server.registerTool(
+    'chat_whatsapp',
+    {
+      description:
+        'Lee un chat de WhatsApp sin exigir empresa. SOLO lo puede usar el usuario del operador; a cualquier otro se le niega. Sirve para alguien sin ' +
+        'cuenta, un grupo o un @lid sin telefono resuelto. DOS FORMAS. (1) Hilo: pasa UNA clave: telefono ' +
+        '(digitos, con o sin indicativo), remoteJid (573001112233@s.whatsapp.net, 123@lid o 120363...@g.us) o ' +
+        'nombre (busca en el pushName del contacto; si coincide con mas de un chat devuelve candidatos y NO ' +
+        'un hilo mezclado). Devuelve mensajes en orden cronologico con direccion (entrante/saliente), ' +
+        'fechaBogota (hora de Colombia) y fechaUtc, tipo, texto o caption, participante en grupos, y ' +
+        'editado/eliminado con textoOriginal, editadoEn y eliminadoEn (un borrado no borra el contenido). ' +
+        'Paginado: pagina y limite (default 100, max 500); total y siguientePagina dicen si falta. Un telefono ' +
+        'y su @lid se unen por la tabla lid_telefono; si el lid no tiene telefono resuelto lo dice en ' +
+        'advertencias en vez de devolver vacio. (2) Busqueda: pasa SOLO buscar (palabra o frase, ej. "50.000" ' +
+        'o "pagos") y devuelve los CHATS donde aparece, con conteo, ultima coincidencia y hasta 3 fragmentos; ' +
+        'con buscar MAS una clave filtra ese hilo a los mensajes que lo contienen. Instancia por defecto: ' +
+        'wa-573105182997 (la linea del operador). Solo lectura. Los grupos se leen por remoteJid: su nombre ' +
+        'no se guarda y el pushName de un grupo es el de quien escribio.',
+      inputSchema: {
+        telefono: z.string().min(1).optional().describe('Digitos del telefono, con o sin indicativo (51958951259)'),
+        remoteJid: z.string().min(1).optional().describe('JID crudo: ...@s.whatsapp.net, ...@lid o ...@g.us'),
+        nombre: z.string().min(1).optional().describe('Texto dentro del pushName del contacto (ej. "Jorge Mikrowisp"). No sirve para grupos'),
+        buscar: z.string().min(1).optional().describe('Palabra o frase dentro de los mensajes. Sola = chats donde aparece; con una clave = filtra ese hilo'),
+        instancia: z.string().min(1).optional().describe('Default wa-573105182997'),
+        desde: z.string().min(1).optional().describe('YYYY-MM-DD hora Bogota, incluido'),
+        hasta: z.string().min(1).optional().describe('YYYY-MM-DD hora Bogota, incluido'),
+        pagina: z.coerce.number().int().positive().optional().describe('Default 1'),
+        limite: z.coerce.number().int().positive().optional().describe('Mensajes por pagina. Default 100, max 500'),
+        orden: z.enum(['asc', 'desc']).optional().describe('asc (default): pagina 1 = lo mas viejo. desc: pagina 1 = lo mas reciente. Dentro de la pagina siempre cronologico'),
+      },
+    },
+    async (args) => {
+      const resultado = chatWhatsappTool(args, { idUsuario: opts.idUsuario });
       return { content: [{ type: 'text', text: JSON.stringify(resultado, null, 2) }] };
     },
   );

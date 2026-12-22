@@ -821,6 +821,56 @@ export const mensajeWhatsapp = sqliteTable('mensaje_whatsapp', {
   // es verificable. Un entrante nunca es apertura (no lo redactamos nosotros), y un saliente
   // a un numero que no matchea contacto tampoco (sin cuenta no hay de que ser el primero).
   esApertura: integer('es_apertura').notNull().default(0),
+  // ── Captura total (2026-12-21) ──────────────────────────────────────────────────────
+  // El operador pidio guardar TODO lo que entra y sale de sus lineas, sin filtro de
+  // privacidad (revierte la regla del 2026-07-26). Diagnostico del 2026-12-21: en 30 dias
+  // Evolution tenia 2.986 mensajes distintos y esta tabla 267 (~9%).
+  //
+  // remoteJid: el JID crudo del hilo ('...@s.whatsapp.net', '...@lid', '...@g.us'). Es la
+  // unica identidad estable de un hilo cuando `telefono` no se pudo resolver (el 94% del
+  // volumen llega como @lid, que NO es un telefono).
+  remoteJid: text('remote_jid'),
+  // tipo: messageType de Baileys ('conversation', 'audioMessage', 'imageMessage', ...).
+  tipo: text('tipo'),
+  // esGrupo: 1 si el remoteJid es '@g.us'. En un grupo `telefono` queda NULL y el remitente
+  // real va en `participante`; nunca se matchea contra contactos ni corta cadencias.
+  esGrupo: integer('es_grupo').notNull().default(0),
+  participante: text('participante'),
+  pushName: text('push_name'),
+  // metadatos: JSON con lo que no es texto (caption, mimetype, segundos de audio, nombre y
+  // tamano del documento). NO guarda el archivo: Evolution no tiene almacenamiento de medios.
+  metadatos: text('metadatos'),
+  // Ediciones y borrados (MESSAGES_EDITED / MESSAGES_DELETE). El texto original se conserva
+  // al editar; un borrado marca la fila y NO borra el contenido (el operador quiere releer).
+  textoOriginal: text('texto_original'),
+  editadoEn: text('editado_en'),
+  eliminadoEn: text('eliminado_en'),
+});
+
+// Traduccion @lid -> telefono (2026-12-21). El 94% de los mensajes llega con un JID @lid, que
+// no es un telefono. Evolution solo manda el telefono en key.remoteJidAlt en una fraccion de
+// los mensajes (medido: 54 de 179 lids de 30 dias), asi que cada vez que un payload trae el par
+// se guarda aca, y todo mensaje posterior (o anterior, via reconciliarMensajesPorLid) de ese
+// lid se resuelve sin depender de que el payload lo repita.
+export const lidTelefono = sqliteTable('lid_telefono', {
+  lid: text('lid').primaryKey(), // '100631654199312@lid'
+  telefono: text('telefono').notNull(), // solo digitos
+  fuente: text('fuente').notNull(), // 'remoteJidAlt' | 'senderPn' | 'backfill'
+  createdAt: text('created_at').notNull(),
+});
+
+// Un mensaje de WhatsApp que el webhook NO pudo guardar (2026-12-21). Antes el endpoint
+// respondia 200 y tragaba el error con console.error: una racha de fallos era invisible. Cada
+// fila es un descarte; la tabla es el contador. NUNCA guarda texto ni telefono, solo lo
+// necesario para saber que paso y reprocesarlo con el backfill.
+export const whatsappDescarte = sqliteTable('whatsapp_descarte', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  fecha: text('fecha').notNull(),
+  referenciaProveedor: text('referencia_proveedor'),
+  evento: text('evento'),
+  mensajeId: text('mensaje_id'),
+  motivo: text('motivo').notNull(), // 'error_guardando' | 'payload_no_reconocido'
+  error: text('error'),
 });
 
 // Histórico de transiciones de etapa comercial (estado_notion). Una fila por cambio.

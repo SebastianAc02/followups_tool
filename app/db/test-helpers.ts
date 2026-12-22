@@ -489,7 +489,33 @@ export function crearDbPrueba() {
       fecha TEXT,
       created_at TEXT,
       direccion TEXT NOT NULL DEFAULT 'entrante',
-      es_apertura INTEGER NOT NULL DEFAULT 0
+      es_apertura INTEGER NOT NULL DEFAULT 0,
+      remote_jid TEXT,
+      tipo TEXT,
+      es_grupo INTEGER NOT NULL DEFAULT 0,
+      participante TEXT,
+      push_name TEXT,
+      metadatos TEXT,
+      texto_original TEXT,
+      editado_en TEXT,
+      eliminado_en TEXT
+    );
+
+    CREATE TABLE lid_telefono (
+      lid TEXT PRIMARY KEY NOT NULL,
+      telefono TEXT NOT NULL,
+      fuente TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE whatsapp_descarte (
+      id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+      fecha TEXT NOT NULL,
+      referencia_proveedor TEXT,
+      evento TEXT,
+      mensaje_id TEXT,
+      motivo TEXT NOT NULL,
+      error TEXT
     );
 
     CREATE TABLE linea_whatsapp (

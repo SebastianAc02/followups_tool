@@ -17,6 +17,7 @@ process.env.ISPS_DB_PATH = dbPath;
 // justo la asimetria que ruteo-linea documenta.
 process.env.PRUEBAS_DB_PATH = crearDbPrueba();
 delete process.env.WHATSAPP_WEBHOOK_TOKEN; // sin token exigido: dev local procesa igual
+process.env.WHATSAPP_CAPTURA_INSTANCIAS = 'linea-hook'; // la captura ampliada solo aplica a lineas listadas
 
 const { POST } = await import('./route.ts');
 
@@ -44,7 +45,7 @@ function payloadSaliente(mensajeId: string, texto: string) {
     event: 'messages.upsert',
     instance: 'linea-hook',
     data: {
-      key: { remoteJid: '573022482292@s.whatsapp.net', fromMe: true, id: mensajeId },
+      key: { remoteJid: '573022482292@s.whatsapp.net', fromMe: true, id: mensajeId } as Record<string, unknown>,
       message: { conversation: texto },
       messageType: 'conversation',
       messageTimestamp: 1785110400,
@@ -101,50 +102,35 @@ test('un segundo saliente a la misma cuenta ya no es apertura', async () => {
   assert.equal(filaDe('hook-2')?.es_apertura, 0);
 });
 
-// BLOQUEANTE de privacidad: la linea del operador es personal y de trabajo a la vez. Un
-// mensaje suyo a un numero que no es contacto de ninguna cuenta es una conversacion privada y
-// no entra a una base comercial. El filtro es por destinatario, con el mismo match de ultimos
-// 10 digitos que usa el entrante.
-test('un saliente a un numero que no es de ninguna cuenta no se guarda', async () => {
-  const privado = {
-    ...payloadSaliente('hook-privado', 'nos vemos en la casa de mi mama a las 7'),
-    data: {
-      ...payloadSaliente('hook-privado', 'nos vemos en la casa de mi mama a las 7').data,
-      key: { remoteJid: '573159876543@s.whatsapp.net', fromMe: true, id: 'hook-privado' },
-    },
-  };
-  const res = await pedir(privado);
-  assert.equal(res.status, 200, 'se acusa recibo igual: Evolution no debe reintentar');
-  assert.deepEqual(await res.json(), { ok: true, ignorado: 'saliente sin cuenta' });
+// CAPTURA TOTAL (2026-12-21, revierte el filtro de privacidad del 2026-07-26): un mensaje del
+// operador a un numero que no es contacto de ninguna cuenta SE GUARDA, sin contacto y sin ser
+// apertura. El operador pidio poder releer cualquier hilo.
+test('un saliente a un numero que no es de ninguna cuenta se guarda con id_contacto NULL', async () => {
+  const otro = payloadSaliente('hook-sin-cuenta', 'nos vemos a las 7');
+  otro.data.key = { remoteJid: '573159876543@s.whatsapp.net', fromMe: true, id: 'hook-sin-cuenta' };
+  const res = await pedir(otro);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, saliente: true });
 
-  assert.equal(filaDe('hook-privado'), undefined, 'ni la fila, ni el texto, ni el numero');
+  const f = filaDe('hook-sin-cuenta');
+  assert.equal(f?.texto, 'nos vemos a las 7');
+  assert.equal(f?.id_contacto, null);
+  assert.equal(f?.es_apertura, 0);
 });
 
-// El acuse tampoco puede delatar el contenido: lo que vuelve es identico mire quien mire, y no
-// dice a quien se le escribio ni que se dijo.
-test('el acuse del descarte no filtra ni el numero ni el texto', async () => {
-  const otroPrivado = {
-    ...payloadSaliente('hook-privado-2', 'te transfiero la plata del arriendo'),
-    data: {
-      ...payloadSaliente('hook-privado-2', 'te transfiero la plata del arriendo').data,
-      key: { remoteJid: '573001112233@s.whatsapp.net', fromMe: true, id: 'hook-privado-2' },
-    },
-  };
-  const cuerpo = JSON.stringify(await (await pedir(otroPrivado)).json());
-  assert.ok(!cuerpo.includes('573001112233'));
-  assert.ok(!cuerpo.includes('arriendo'));
-});
-
-// El endpoint sigue ignorando lo que no le toca: un cambio en el camino del saliente no puede
-// ampliar lo que la base guarda por accidente.
-test('lo que no es un mensaje con texto se sigue ignorando', async () => {
-  const res = await pedir({ event: 'connection.update', instance: 'linea-hook', data: { state: 'open' } });
-  assert.deepEqual(await res.json(), { ok: true, ignorado: true });
-
+function totalFilas() {
   const db = raw();
   const n = (db.prepare(`SELECT count(*) n FROM mensaje_whatsapp`).get() as { n: number }).n;
   db.close();
-  assert.equal(n, 2, 'solo las dos filas de los tests anteriores');
+  return n;
+}
+
+// El endpoint sigue ignorando lo que no es un mensaje: un evento de conexion no escribe nada.
+test('lo que no es un mensaje se sigue ignorando', async () => {
+  const antes = totalFilas();
+  const res = await pedir({ event: 'connection.update', instance: 'linea-hook', data: { state: 'open' } });
+  assert.deepEqual(await res.json(), { ok: true, ignorado: true });
+  assert.equal(totalFilas(), antes);
 });
 
 // Regresion del camino que ya funcionaba: el entrante entra primero y sigue guardandose como
@@ -164,4 +150,198 @@ test('el entrante sigue entrando por su camino de siempre', async () => {
   const f = filaDe('hook-in-1');
   assert.equal(f?.direccion, 'entrante');
   assert.equal(f?.es_apertura, 0, 'un entrante nunca abre: no lo redactamos nosotros');
+});
+
+function tabla(sql: string, ...params: unknown[]) {
+  const db = raw();
+  const r = db.prepare(sql).all(...params);
+  db.close();
+  return r as Record<string, unknown>[];
+}
+
+function payloadEntranteLid(id: string, texto: string, conAlt: boolean) {
+  return {
+    event: 'messages.upsert',
+    instance: 'linea-hook',
+    data: {
+      key: {
+        remoteJid: '100000000000042@lid',
+        ...(conAlt ? { remoteJidAlt: '573022482292@s.whatsapp.net' } : {}),
+        fromMe: false,
+        id,
+        addressingMode: 'lid',
+      },
+      pushName: 'Andres',
+      message: { conversation: texto },
+      messageType: 'conversation',
+      messageTimestamp: 1785110500,
+    },
+  };
+}
+
+// El caso central del diagnostico: el 94% llega como @lid. Un mensaje sin telefono se guarda
+// con el lid como identidad; cuando otro payload del mismo lid trae el telefono, el hilo se
+// reconcilia hacia atras (telefono y contacto) y los siguientes ya llegan resueltos.
+test('@lid: sin telefono se guarda por lid; al aprender el par se reconcilia y matchea el contacto', async () => {
+  await pedir(payloadEntranteLid('lid-1', 'buenas, soy Andres', false));
+  let f = tabla(`SELECT telefono, id_contacto, remote_jid, tipo FROM mensaje_whatsapp WHERE mensaje_id='lid-1'`)[0];
+  assert.equal(f.telefono, null, 'no se inventa un telefono');
+  assert.equal(f.id_contacto, null);
+  assert.equal(f.remote_jid, '100000000000042@lid');
+  assert.equal(f.tipo, 'conversation');
+
+  await pedir(payloadEntranteLid('lid-2', 'segundo mensaje', true));
+  f = tabla(`SELECT telefono, id_contacto FROM mensaje_whatsapp WHERE mensaje_id='lid-2'`)[0];
+  assert.equal(f.telefono, '573022482292');
+  assert.ok(f.id_contacto, 'el telefono resuelto matchea el contacto de la cuenta');
+
+  const previo = tabla(`SELECT telefono, id_contacto FROM mensaje_whatsapp WHERE mensaje_id='lid-1'`)[0];
+  assert.equal(previo.telefono, '573022482292', 'el mensaje anterior del mismo lid se reconcilio');
+  assert.ok(previo.id_contacto);
+
+  await pedir(payloadEntranteLid('lid-3', 'tercero, sin alt', false));
+  f = tabla(`SELECT telefono, id_contacto FROM mensaje_whatsapp WHERE mensaje_id='lid-3'`)[0];
+  assert.equal(f.telefono, '573022482292', 'se resuelve por lid_telefono sin que el payload lo repita');
+  assert.ok(f.id_contacto);
+});
+
+test('un grupo se guarda con es_grupo, sin telefono y sin contacto', async () => {
+  await pedir({
+    event: 'messages.upsert',
+    instance: 'linea-hook',
+    data: {
+      key: { remoteJid: '120363000000000001@g.us', participant: '573022482292@s.whatsapp.net', fromMe: false, id: 'grp-1' },
+      message: { conversation: 'mensaje de grupo' },
+      messageType: 'conversation',
+      messageTimestamp: 1785110600,
+    },
+  });
+  const f = tabla(`SELECT es_grupo, telefono, id_contacto, participante, texto FROM mensaje_whatsapp WHERE mensaje_id='grp-1'`)[0];
+  assert.equal(f.es_grupo, 1);
+  assert.equal(f.telefono, null);
+  assert.equal(f.id_contacto, null, 'el participante NO matchea contactos: un grupo no corta cadencias');
+  assert.equal(f.participante, '573022482292');
+  assert.equal(f.texto, 'mensaje de grupo');
+});
+
+test('un audio entrante se guarda con tipo y metadatos', async () => {
+  await pedir({
+    event: 'messages.upsert',
+    instance: 'linea-hook',
+    data: {
+      key: { remoteJid: '573022482292@s.whatsapp.net', fromMe: false, id: 'aud-1' },
+      message: { audioMessage: { url: 'x', mimetype: 'audio/ogg; codecs=opus', seconds: 21, ptt: true } },
+      messageType: 'audioMessage',
+      messageTimestamp: 1785110700,
+    },
+  });
+  const f = tabla(`SELECT tipo, texto, metadatos, id_contacto FROM mensaje_whatsapp WHERE mensaje_id='aud-1'`)[0];
+  assert.equal(f.tipo, 'audioMessage');
+  assert.equal(f.texto, null);
+  assert.deepEqual(JSON.parse(f.metadatos as string), { mimetype: 'audio/ogg; codecs=opus', seconds: 21, ptt: true });
+  assert.ok(f.id_contacto);
+});
+
+test('MESSAGES_EDITED conserva el texto original; MESSAGES_DELETE marca y no borra', async () => {
+  await pedir(payloadSaliente('ed-1', 'texto con error'));
+  await pedir({
+    event: 'messages.edited',
+    instance: 'linea-hook',
+    data: {
+      key: { remoteJid: '573022482292@s.whatsapp.net', fromMe: true, id: 'ed-evt' },
+      message: { protocolMessage: { key: { id: 'ed-1' }, type: 'MESSAGE_EDIT', editedMessage: { conversation: 'texto corregido' } } },
+      messageTimestamp: 1785110800,
+    },
+  });
+  let f = tabla(`SELECT texto, texto_original, editado_en, eliminado_en FROM mensaje_whatsapp WHERE mensaje_id='ed-1'`)[0];
+  assert.equal(f.texto, 'texto corregido');
+  assert.equal(f.texto_original, 'texto con error');
+  assert.ok(f.editado_en);
+
+  const res = await pedir({
+    event: 'messages.delete',
+    instance: 'linea-hook',
+    data: { key: { remoteJid: '573022482292@s.whatsapp.net', fromMe: true, id: 'ed-1' } },
+  });
+  assert.deepEqual(await res.json(), { ok: true, eliminado: true });
+  f = tabla(`SELECT texto, eliminado_en FROM mensaje_whatsapp WHERE mensaje_id='ed-1'`)[0];
+  assert.ok(f.eliminado_en);
+  assert.equal(f.texto, 'texto corregido', 'borrado no es perder el contenido');
+});
+
+test('un evento de mensaje sin id queda contado en whatsapp_descarte y responde 200', async () => {
+  const res = await pedir({ event: 'messages.upsert', instance: 'linea-hook', data: { key: { fromMe: false } } });
+  assert.equal(res.status, 200);
+  const d = tabla(`SELECT motivo, referencia_proveedor FROM whatsapp_descarte`);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].motivo, 'payload_no_reconocido');
+  assert.equal(d[0].referencia_proveedor, 'linea-hook');
+});
+
+test('un error guardando responde 200, queda en whatsapp_descarte y no filtra el texto', async () => {
+  const db = raw();
+  db.exec(`ALTER TABLE mensaje_whatsapp RENAME TO mensaje_whatsapp_x`);
+  db.close();
+  try {
+    const res = await pedir(payloadSaliente('boom-1', 'secreto que no debe quedar en el descarte'));
+    assert.equal(res.status, 200);
+  } finally {
+    const d2 = raw();
+    d2.exec(`ALTER TABLE mensaje_whatsapp_x RENAME TO mensaje_whatsapp`);
+    d2.close();
+  }
+  const d = tabla(`SELECT * FROM whatsapp_descarte WHERE mensaje_id='boom-1'`);
+  assert.equal(d.length, 1);
+  assert.equal(d[0].motivo, 'error_guardando');
+  assert.ok(!JSON.stringify(d[0]).includes('secreto'));
+});
+
+// Lista permitida (core/captura-whatsapp.ts): una linea fuera de la lista, como la personal,
+// conserva exactamente el comportamiento anterior a la captura total.
+const PERSONAL = 'wa-12368895214';
+function personal(id: string, over: { jid?: string; fromMe?: boolean; message?: Record<string, unknown>; event?: string; alt?: string } = {}) {
+  return {
+    event: over.event ?? 'messages.upsert',
+    instance: PERSONAL,
+    data: {
+      key: { remoteJid: over.jid ?? '573159000000@s.whatsapp.net', fromMe: over.fromMe ?? false, id, ...(over.alt ? { remoteJidAlt: over.alt } : {}) },
+      message: over.message ?? { conversation: 'algo privado' },
+      messageType: 'conversation',
+      messageTimestamp: 1785110900,
+    },
+  };
+}
+
+test('linea fuera de la lista: saliente sin contacto no se guarda', async () => {
+  const res = await pedir(personal('per-1', { fromMe: true }));
+  assert.deepEqual(await res.json(), { ok: true, ignorado: 'saliente sin cuenta' });
+  assert.equal(filaDe('per-1'), undefined);
+});
+
+test('linea fuera de la lista: entrante sin contacto queda sin texto, telefono ni metadatos', async () => {
+  await pedir(personal('per-2'));
+  const f = tabla(`SELECT texto, telefono, remote_jid, tipo, push_name, metadatos FROM mensaje_whatsapp WHERE mensaje_id='per-2'`)[0];
+  assert.deepEqual(f, { texto: null, telefono: null, remote_jid: null, tipo: null, push_name: null, metadatos: null });
+});
+
+test('linea fuera de la lista: audio, send.message, ediciones y @lid con alt no amplian nada', async () => {
+  const antes = totalFilas();
+  await pedir(personal('per-3', { message: { audioMessage: { seconds: 3 } } }));
+  await pedir(personal('per-4', { event: 'send.message', fromMe: true }));
+  await pedir({ event: 'messages.delete', instance: PERSONAL, data: { key: { id: 'per-2' } } });
+  assert.equal(totalFilas(), antes);
+  assert.equal(tabla(`SELECT eliminado_en FROM mensaje_whatsapp WHERE mensaje_id='per-2'`)[0].eliminado_en, null);
+
+  await pedir(personal('per-5', { jid: '100000000000077@lid', alt: '573022482292@s.whatsapp.net' }));
+  const f = tabla(`SELECT id_contacto FROM mensaje_whatsapp WHERE mensaje_id='per-5'`)[0];
+  assert.equal(f.id_contacto, null, 'como antes, un @lid no se traduce a telefono');
+  assert.equal(tabla(`SELECT * FROM lid_telefono WHERE lid='100000000000077@lid'`).length, 0);
+});
+
+test('linea fuera de la lista: un contacto conocido se sigue guardando y la apertura no cambia', async () => {
+  await pedir(personal('per-6', { jid: '573022482292@s.whatsapp.net', message: { conversation: 'respuesta' } }));
+  const f = filaDe('per-6');
+  assert.equal(f?.texto, 'respuesta');
+  assert.ok(f?.id_contacto);
+  assert.equal(f?.es_apertura, 0);
 });

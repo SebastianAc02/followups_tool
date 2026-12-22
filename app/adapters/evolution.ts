@@ -46,7 +46,12 @@ function webhookDeCreacion(): WebhookCreacion {
     // tracking (parsearAcuseLectura/guardarVistoWhatsapp) -- sin suscribirlo, ese
     // camino esta construido y nunca se ejecuta: Evolution simplemente no lo manda.
     // Medido 2026-07-16: instancia ya conectada mostraba 0 vistos pese a leerlos de verdad.
-    events: ['MESSAGES_UPSERT', 'MESSAGES_UPDATE'],
+    //
+    // 2026-12-21, captura total: MESSAGES_EDITED y MESSAGES_DELETE (ediciones y borrados de un
+    // mensaje ya guardado) y SEND_MESSAGE (lo que sale por la API de Evolution). OJO, solo
+    // aplica a instancias CREADAS desde ahora: las ya existentes conservan su lista vieja hasta
+    // que se les haga POST /webhook/set/<instancia> (ver docs/captura-whatsapp.md).
+    events: ['MESSAGES_UPSERT', 'MESSAGES_UPDATE', 'MESSAGES_EDITED', 'MESSAGES_DELETE', 'SEND_MESSAGE'],
   };
 }
 
@@ -284,14 +289,142 @@ function asString(v: unknown): string | null {
 
 // El texto segun messageType. 'conversation' CONFIRMADO en vivo (payload real Fase 0).
 // 'extendedTextMessage.text' (un reply citado o con link preview) es la forma documentada
-// de Baileys pero NO capturada en vivo todavia: se soporta para no perder replies reales,
-// dejando la marca de que no esta confirmada con dato propio.
+// de Baileys. Desde 2026-12-21 tambien el caption de imagen/video/documento y la opcion que
+// el contacto toco en un boton o lista: es lo que la persona "dijo" aunque no haya tecleado.
 function extraerTexto(message: Record<string, unknown> | null): string | null {
   if (!message) return null;
   const conversation = asString(message.conversation);
   if (conversation) return conversation;
   const ext = asRecord(message.extendedTextMessage);
-  return ext ? asString(ext.text) : null;
+  const extTexto = ext ? asString(ext.text) : null;
+  if (extTexto) return extTexto;
+  for (const clave of ['imageMessage', 'videoMessage', 'documentMessage']) {
+    const caption = asString(asRecord(message[clave])?.caption);
+    if (caption) return caption;
+  }
+  const conCaption = asRecord(asRecord(asRecord(message.documentWithCaptionMessage)?.message)?.documentMessage);
+  if (conCaption && asString(conCaption.caption)) return asString(conCaption.caption);
+  const boton = asRecord(message.buttonsResponseMessage);
+  if (boton && asString(boton.selectedDisplayText)) return asString(boton.selectedDisplayText);
+  const lista = asRecord(message.listResponseMessage);
+  if (lista && asString(lista.title)) return asString(lista.title);
+  // Formas medidas en 30 dias de mensajes reales (2026-12-21): plantillas, mensajes interactivos
+  // y botones, que antes salian sin texto aunque lo tenian.
+  const hidratada = asRecord(asRecord(message.templateMessage)?.hydratedTemplate);
+  if (hidratada) {
+    const partes = [asString(hidratada.hydratedTitleText), asString(hidratada.hydratedContentText)].filter(Boolean);
+    if (partes.length) return partes.join('\n');
+  }
+  const interactivo = asString(asRecord(asRecord(message.interactiveMessage)?.body)?.text);
+  if (interactivo) return interactivo;
+  const respuestaInteractiva = asString(asRecord(asRecord(message.interactiveResponseMessage)?.body)?.text);
+  if (respuestaInteractiva) return respuestaInteractiva;
+  const botones = asString(asRecord(message.buttonsMessage)?.contentText);
+  if (botones) return botones;
+  const plantilla = asRecord(message.templateButtonReplyMessage);
+  if (plantilla && asString(plantilla.selectedDisplayText)) return asString(plantilla.selectedDisplayText);
+  return null;
+}
+
+// Claves de `message` que Baileys agrega como envoltorio y no son el contenido.
+const CLAVES_ENVOLTORIO = new Set(['messageContextInfo', 'senderKeyDistributionMessage', 'deviceListMetadata']);
+// Tipos que se guardan pero NO son "el contacto escribio algo": no cortan cadencia.
+const TIPOS_SIN_CONTENIDO = new Set([
+  'reactionMessage',
+  'protocolMessage',
+  'senderKeyDistributionMessage',
+  'messageContextInfo',
+  'pollUpdateMessage',
+  'keepInChatMessage',
+  'editedMessage',
+]);
+
+function extraerTipo(data: Record<string, unknown>, message: Record<string, unknown> | null): string {
+  const declarado = asString(data.messageType);
+  if (declarado) return declarado;
+  if (message) {
+    const clave = Object.keys(message).find((k) => !CLAVES_ENVOLTORIO.has(k));
+    if (clave) return clave;
+  }
+  return 'desconocido';
+}
+
+// Metadatos de un mensaje no textual: SOLO escalares de una lista blanca. Se deja afuera todo
+// lo que pesa o no sirve para releer (url, mediaKey, directPath, jpegThumbnail en base64): el
+// archivo en si no se guarda, Evolution no tiene almacenamiento de medios.
+const CAMPOS_METADATO = [
+  'mimetype', 'seconds', 'ptt', 'caption', 'fileLength', 'fileName', 'pageCount', 'width', 'height',
+  'displayName', 'name', 'text', 'degreesLatitude', 'degreesLongitude', 'title',
+];
+function extraerMetadatos(message: Record<string, unknown> | null, tipo: string): Record<string, unknown> | null {
+  if (!message) return null;
+  let cuerpo = asRecord(message[tipo]);
+  if (!cuerpo && tipo === 'documentWithCaptionMessage') {
+    cuerpo = asRecord(asRecord(asRecord(message.documentWithCaptionMessage)?.message)?.documentMessage);
+  }
+  if (!cuerpo) return null;
+  const out: Record<string, unknown> = {};
+  for (const campo of CAMPOS_METADATO) {
+    const v = cuerpo[campo];
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') out[campo] = v;
+    // fileLength y seconds llegan a veces como objeto Long {low, high}: se toma low.
+    else if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).low === 'number') {
+      out[campo] = (v as Record<string, unknown>).low;
+    }
+  }
+  const opciones = Array.isArray(cuerpo.options) ? cuerpo.options.map((o) => asString(asRecord(o)?.optionName)).filter(Boolean) : [];
+  if (opciones.length) out.opciones = opciones;
+  return Object.keys(out).length ? out : null;
+}
+
+// JID -> solo digitos si es un telefono ('...@s.whatsapp.net' o '...@c.us'); null si no.
+function telefonoDeJid(jid: string | null): string | null {
+  if (!jid) return null;
+  const [usuario, servidor] = jid.split('@');
+  if (servidor !== 's.whatsapp.net' && servidor !== 'c.us') return null;
+  const digitos = (usuario.split(':')[0] ?? '').replace(/\D/g, '');
+  return digitos || null;
+}
+
+// Identidad del hilo. El 94% del volumen de 30 dias llega como '@lid', que NO es un telefono
+// (diagnostico 2026-12-21). El telefono, cuando viene, esta en key.remoteJidAlt (medido en
+// la base de Evolution: 54 de 179 lids distintos lo traen en algun mensaje) o en senderPn.
+// El resto queda con telefono null y se resuelve despues por la tabla lid_telefono.
+//
+// Nunca se infiere un telefono por pushName ni por parecido: asignar el numero equivocado
+// seria meter la conversacion de alguien en la ficha de otra cuenta.
+type IdentidadHilo = {
+  remoteJid: string;
+  telefono: string | null;
+  lid: string | null;
+  esGrupo: boolean;
+  participante: string | null;
+  fuenteTelefono: string | null;
+};
+function resolverIdentidad(key: Record<string, unknown>, data: Record<string, unknown>, remoteJid: string): IdentidadHilo {
+  const esGrupo = remoteJid.endsWith('@g.us');
+  const lid = remoteJid.endsWith('@lid') ? remoteJid : null;
+  let telefono: string | null = null;
+  let fuenteTelefono: string | null = null;
+  if (!esGrupo) {
+    telefono = telefonoDeJid(remoteJid);
+    if (!telefono && lid) {
+      const alt = telefonoDeJid(asString(key.remoteJidAlt));
+      const sender = telefonoDeJid(asString(key.senderPn) ?? asString(data.senderPn));
+      if (alt) {
+        telefono = alt;
+        fuenteTelefono = 'remoteJidAlt';
+      } else if (sender) {
+        telefono = sender;
+        fuenteTelefono = 'senderPn';
+      }
+    }
+  }
+  const participanteCrudo = asString(key.participant) ?? asString(data.participant);
+  const participante = esGrupo
+    ? telefonoDeJid(asString(key.participantAlt)) ?? telefonoDeJid(participanteCrudo) ?? participanteCrudo
+    : null;
+  return { remoteJid, telefono, lid, esGrupo, participante, fuenteTelefono };
 }
 
 // Cuerpo comun de las dos direcciones. Se separo del parser entrante (2026-07-26) al agregar
@@ -303,7 +436,76 @@ function extraerTexto(message: Record<string, unknown> | null): string | null {
 // no mandar la clave (undefined) y en ese caso no sabemos quien lo mando. Un undefined tratado
 // como false habria metido nuestros propios mensajes en la cola de "el ISP contesto", que es
 // justo lo que corta cadencias.
-function parsearUpsert(payload: unknown, fromMeEsperado: boolean): MensajeEntrante | null {
+// Eventos que traen un mensaje completo. 'send.message' es el eco de lo que sale por la API de
+// Evolution (SEND_MESSAGE); comparte shape con el upsert y el mismo mensajeId UNIQUE absorbe el
+// duplicado cuando llegan los dos.
+const EVENTOS_MENSAJE = new Set(['messages.upsert', 'send.message']);
+
+// Desde 2026-12-21 NO descarta por falta de texto ni de telefono: el operador pidio guardar
+// todo. Solo devuelve null cuando el payload no es un mensaje o no se sabe de quien es
+// (fromMe ausente) o cual es (sin id o sin remoteJid).
+function parsearUpsert(payload: unknown, fromMeEsperado: boolean): (MensajeEntrante & MensajeSaliente) | null {
+  const p = asRecord(payload);
+  if (!p) return null;
+  // Solo mensajes nuevos. El mismo webhook tambien empuja 'messages.update' (acuses
+  // DELIVERY_ACK) y 'connection.update' -- se descartan.
+  if (typeof p.event !== 'string' || !EVENTOS_MENSAJE.has(p.event)) return null;
+
+  const data = asRecord(p.data);
+  const key = data ? asRecord(data.key) : null;
+  if (!data || !key) return null;
+  if (key.fromMe !== fromMeEsperado) return null;
+
+  const mensajeId = asString(key.id);
+  const remoteJid = asString(key.remoteJid);
+  if (!mensajeId || !remoteJid) return null;
+
+  const message = asRecord(data.message);
+  const tipo = extraerTipo(data, message);
+  const identidad = resolverIdentidad(key, data, remoteJid);
+
+  // referenciaProveedor = nombre de instancia (p.instance = 'prueba'), lo mismo que
+  // guarda linea_whatsapp.referencia_proveedor y usa enviarPaso. instanceId (UUID) NO
+  // sirve aca porque no es como identificamos la linea del lado nuestro.
+  const referenciaProveedor = asString(p.instance) ?? '';
+
+  // messageTimestamp es unix EN SEGUNDOS (verificado en vivo: 1783648298). Fallback a
+  // date_time (ISO) si no viniera.
+  const ts = data.messageTimestamp;
+  const fecha =
+    typeof ts === 'number' ? new Date(ts * 1000).toISOString() : asString(p.date_time) ?? '';
+
+  return {
+    referenciaProveedor,
+    telefono: identidad.telefono,
+    texto: extraerTexto(message),
+    mensajeId,
+    fecha,
+    remoteJid: identidad.remoteJid,
+    lid: identidad.lid,
+    tipo,
+    esGrupo: identidad.esGrupo,
+    participante: identidad.participante,
+    pushName: asString(data.pushName),
+    metadatos: extraerMetadatos(message, tipo),
+    esContenido: !TIPOS_SIN_CONTENIDO.has(tipo),
+    fuenteTelefono: identidad.fuenteTelefono,
+  };
+}
+
+// ── Lectura heredada (instancias fuera de la lista de captura, ver core/captura-whatsapp.ts) ──
+// Copia del parser anterior a la captura total: solo messages.upsert, solo texto plano, y los
+// digitos del remoteJid como telefono (sin traducir @lid). Mantiene para esas lineas exactamente
+// lo que cortaba cadencias y lo que se guardaba antes.
+function extraerTextoHeredado(message: Record<string, unknown> | null): string | null {
+  if (!message) return null;
+  const conversation = asString(message.conversation);
+  if (conversation) return conversation;
+  const ext = asRecord(message.extendedTextMessage);
+  return ext ? asString(ext.text) : null;
+}
+
+function parsearUpsertHeredado(payload: unknown, fromMeEsperado: boolean): MensajeEntrante | null {
   const p = asRecord(payload);
   if (!p) return null;
   // Solo mensajes nuevos. El mismo webhook tambien empuja 'messages.update' (acuses
@@ -319,7 +521,7 @@ function parsearUpsert(payload: unknown, fromMeEsperado: boolean): MensajeEntran
   const remoteJid = asString(key.remoteJid);
   if (!mensajeId || !remoteJid) return null;
 
-  const texto = extraerTexto(asRecord(data.message));
+  const texto = extraerTextoHeredado(asRecord(data.message));
   if (!texto) return null; // v1: solo texto (audio/media/sticker se ignoran)
 
   // remoteJid: '573022482292@s.whatsapp.net' -> solo digitos '573022482292'.
@@ -340,9 +542,17 @@ function parsearUpsert(payload: unknown, fromMeEsperado: boolean): MensajeEntran
   return { referenciaProveedor, telefono, texto, mensajeId, fecha };
 }
 
+export function parsearMensajeEntranteHeredado(payload: unknown): MensajeEntrante | null {
+  return parsearUpsertHeredado(payload, false);
+}
+
+export function parsearMensajeSalienteHeredado(payload: unknown): MensajeSaliente | null {
+  return parsearUpsertHeredado(payload, true);
+}
+
 // Traduce el body crudo del webhook de Evolution a un evento de dominio, o null si no es
-// una respuesta entrante que nos interese (otro evento, algo que mandamos nosotros, o
-// un mensaje sin texto). Nunca tira: entrada no confiable, se descarta en silencio.
+// una respuesta entrante que nos interese (otro evento o algo que mandamos nosotros; un mensaje
+// sin texto SI se devuelve desde 2026-12-21). Nunca tira: entrada no confiable, se descarta en silencio.
 export function parsearMensajeEntrante(payload: unknown): MensajeEntrante | null {
   // fromMe:false = me lo mandaron. fromMe:true (incluido el self-chat) es el saliente y lo
   // toma parsearMensajeSaliente: sigue sin ser una respuesta entrante y no corta cadencia.
@@ -481,7 +691,7 @@ function mapearMensaje(r: unknown): MensajeEvolution | null {
     key: { id, remoteJid, remoteJidAlt: asString(key.remoteJidAlt), fromMe: key.fromMe },
     messageTimestamp: ts,
     messageType: asString(rec.messageType),
-    texto: extraerTexto(asRecord(rec.message)),
+    texto: extraerTextoHeredado(asRecord(rec.message)),
   };
 }
 
@@ -572,4 +782,45 @@ export async function archivarChatEvolution(
   });
   if (!data.chatId) throw new Error(`Evolution no devolvio chatId al archivar por ${instancia}: ${JSON.stringify(data)}`);
   return { chatId: data.chatId, respuestaCruda: data };
+}
+
+export type EventoMensaje = {
+  tipo: 'editado' | 'eliminado';
+  mensajeId: string; // key.id del mensaje ORIGINAL (el que ya esta guardado)
+  referenciaProveedor: string;
+  fecha: string; // ISO de cuando ocurrio la edicion o el borrado
+  textoNuevo: string | null; // solo en 'editado'
+};
+
+// Ediciones y borrados (2026-12-21). OJO: la forma NO esta confirmada con un payload real
+// capturado en vivo (la instancia no estaba suscrita a estos eventos, ese es justamente el
+// cambio). Se modela con la forma documentada de Baileys/Evolution v2 y se lee de forma
+// tolerante: el id del original sale de protocolMessage.key.id (edicion) o de key.id / keyId /
+// id (borrado). Si un evento real no calza, el route lo anota en whatsapp_descarte con el motivo
+// 'payload_no_reconocido' y el payload crudo se puede inspeccionar ahi mismo.
+export function parsearEventoMensaje(payload: unknown): EventoMensaje | null {
+  const p = asRecord(payload);
+  if (!p || typeof p.event !== 'string') return null;
+  const data = asRecord(p.data);
+  if (!data) return null;
+  const referenciaProveedor = asString(p.instance) ?? '';
+  const ts = data.messageTimestamp;
+  const fecha = typeof ts === 'number' ? new Date(ts * 1000).toISOString() : asString(p.date_time) ?? new Date().toISOString();
+
+  if (p.event === 'messages.edited' || p.event === 'messages.edit') {
+    const message = asRecord(data.message);
+    const protocolo =
+      asRecord(message?.protocolMessage) ??
+      asRecord(asRecord(asRecord(message?.editedMessage)?.message)?.protocolMessage);
+    const mensajeId = asString(asRecord(protocolo?.key)?.id) ?? asString(asRecord(data.key)?.id);
+    if (!mensajeId) return null;
+    const nuevo = protocolo ? extraerTexto(asRecord(protocolo.editedMessage)) : null;
+    return { tipo: 'editado', mensajeId, referenciaProveedor, fecha, textoNuevo: nuevo };
+  }
+  if (p.event === 'messages.delete') {
+    const mensajeId = asString(asRecord(data.key)?.id) ?? asString(data.keyId) ?? asString(data.id);
+    if (!mensajeId) return null;
+    return { tipo: 'eliminado', mensajeId, referenciaProveedor, fecha, textoNuevo: null };
+  }
+  return null;
 }
