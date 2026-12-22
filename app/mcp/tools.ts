@@ -35,6 +35,8 @@ import {
   type EventoClasificadoParaMatriz,
 } from '../core/matriz-clientes-correo';
 import { EJECUTOR_POR_DEFECTO } from '../db/validation';
+import { capturaPermitida, INSTANCIA_OPERADOR } from '../core/captura-whatsapp';
+import { usuarioPorId } from '../db/organizacion-repository';
 import {
   duracionPromedioPorEtapa,
   cicloVentaPromedio,
@@ -43,6 +45,8 @@ import {
   historialEtapasEmpresa,
   pipelineParaEndpoint,
   aperturasWhatsapp,
+  chatWhatsappLeer,
+  chatWhatsappBuscar,
   aprobarYProgramarPaso,
   enviosProgramadosDelDia,
   type EnvioProgramado,
@@ -91,6 +95,9 @@ import {
   type MarcarGrupoInput,
   type MarcarGrupoResultado,
   marcarDescarte,
+  desenlazarNotion,
+  type DesenlazarNotionInput,
+  type DesenlazarNotionResultado,
   cuentasParaTandas,
   toquesParaActividadCanal,
   marcarTareaBloqueante,
@@ -407,9 +414,11 @@ export type PipelineOutput = {
 // el modulo entero de next/server); es la misma decision de "no fabricar un import raro"
 // que ya se ve en otros pares route+core del repo. La QUERY no se duplica (pipelineParaEndpoint
 // es la unica fuente), solo la composicion de las ~10 lineas que arman cada fila.
+// Los leads con descarte vigente no salen (2026-11-26), igual que en la pantalla de Pipeline. hoy()
+// del request y no la fecha real: con el reloj de demo, la congelada vence el mismo dia en las dos.
 export function pipeline(input: PipelineInput = {}): PipelineOutput {
   const idOrganizacion = resolverOrganizacion(input.idOrganizacion);
-  const filas = pipelineParaEndpoint(idOrganizacion);
+  const filas = pipelineParaEndpoint(idOrganizacion, { sinDescartesEnLead: hoy() });
 
   const empresas: PipelineDeal[] = filas.map((f) => {
     const usuarios = f.usuariosEfectivos ?? 0;
@@ -473,7 +482,7 @@ export type EmbudoInput = { idOrganizacion?: number; owner?: string };
 
 export function embudoTool(input: EmbudoInput) {
   const idOrganizacion = resolverOrganizacion(input.idOrganizacion);
-  const conteos = embudoPipeline(idOrganizacion, input.owner ? { owner: input.owner } : undefined);
+  const conteos = embudoPipeline(idOrganizacion, { owner: input.owner, hoy: hoy() });
   const porEtapa = conteos
     .filter((c) => c.estado !== CLAVE_SIN_ETAPA)
     .map((c) => ({ etapa: c.estado, total: c.total, usuarios: c.usuarios }))
@@ -643,6 +652,12 @@ export function marcarGrupoTool(input: MarcarGrupoInput, idOrganizacion: number)
 // si el descarte esta vigente: una congelada con fecha pasada vuelve sola y la respuesta lo dice.
 export function marcarDescarteTool(input: MarcarDescarteInput, idOrganizacion: number): MarcarDescarteResultado {
   return marcarDescarte(input, idOrganizacion);
+}
+
+// Suelta el notion_page_id de una cuenta cuya ficha ya no existe. Devuelve la empresa releida y el
+// page id que tenia; si no tenia ninguno, el dominio lanza en vez de reportar exito.
+export function desenlazarNotionTool(input: DesenlazarNotionInput, idOrganizacion: number): DesenlazarNotionResultado {
+  return desenlazarNotion(input, idOrganizacion);
 }
 
 export function marcarCanalTool(input: MarcarCanalInput, idOrganizacion: number): MarcarCanalResultado {
@@ -1655,6 +1670,106 @@ export function planVsEjecutadoTool(input: PlanVsEjecutadoInput) {
     noEjecutados,
     ejecutados,
     fueraDelPlan,
+  };
+}
+
+// --- chat_whatsapp (LECTURA, 2026-12-21) -----------------------------------------------
+//
+// Hilo de WhatsApp SIN exigir empresa: por telefono, remote_jid o nombre (push_name), o busqueda
+// de una palabra en todos los mensajes. Es la puerta para lo que no tiene cuenta: un contacto
+// nuevo, un grupo, un @lid sin telefono resuelto. Solo lee, y solo para el usuario del operador.
+// Quien puede usar chat_whatsapp: el id o el email del usuario del operador. Sin configurar, o
+// sin identidad en la sesion, se niega (falla cerrado). admin y verTodoPipeline no cuentan.
+export const CHAT_WHATSAPP_USUARIO_ENV = 'CHAT_WHATSAPP_USUARIO';
+
+function exigirOperadorChatWhatsapp(idUsuario: string | undefined): void {
+  const permitido = (process.env[CHAT_WHATSAPP_USUARIO_ENV] ?? '').trim();
+  const id = (idUsuario ?? '').trim();
+  const autorizado =
+    permitido !== '' &&
+    id !== '' &&
+    (id === permitido || (permitido.includes('@') && usuarioPorId(id)?.email.toLowerCase() === permitido.toLowerCase()));
+  if (!autorizado) {
+    throw new Error('chat_whatsapp: acceso denegado. Solo el usuario del operador puede leer los chats de WhatsApp.');
+  }
+}
+export const LIMITE_CHAT_WHATSAPP = 100;
+export const LIMITE_MAXIMO_CHAT_WHATSAPP = 500;
+
+export type ChatWhatsappInput = {
+  telefono?: string;
+  remoteJid?: string;
+  nombre?: string;
+  buscar?: string;
+  instancia?: string;
+  desde?: string;
+  hasta?: string;
+  pagina?: number;
+  limite?: number;
+  orden?: 'asc' | 'desc';
+};
+
+export function chatWhatsappTool(input: ChatWhatsappInput, sesion?: { idUsuario?: string }) {
+  exigirOperadorChatWhatsapp(sesion?.idUsuario);
+  const instancia = input.instancia ?? INSTANCIA_OPERADOR;
+  if (!capturaPermitida(instancia)) {
+    throw new Error(`chat_whatsapp: la instancia ${instancia} no esta en la lista de captura.`);
+  }
+  const tieneClave = Boolean(input.telefono || input.remoteJid || input.nombre);
+
+  // Forma 2: palabra sin clave de chat = en que chats aparece.
+  if (input.buscar && !tieneClave) {
+    const r = chatWhatsappBuscar(input.buscar, { instancia, desde: input.desde, hasta: input.hasta, limiteChats: 20 });
+    return {
+      modo: 'busqueda' as const,
+      instancia,
+      buscar: input.buscar,
+      totalChats: r.totalChats,
+      truncado: r.totalChats > r.chats.length,
+      chats: r.chats,
+      advertencias: r.totalChats === 0 ? [`Ningun mensaje guardado de ${instancia} contiene "${input.buscar}" en el rango.`] : [],
+    };
+  }
+
+  if (!tieneClave) {
+    throw new Error('chat_whatsapp necesita telefono, remoteJid, nombre o buscar.');
+  }
+
+  const limite = Math.min(input.limite ?? LIMITE_CHAT_WHATSAPP, LIMITE_MAXIMO_CHAT_WHATSAPP);
+  const pagina = input.pagina ?? 1;
+  const r = chatWhatsappLeer(
+    { telefono: input.telefono, remoteJid: input.remoteJid, nombre: input.nombre },
+    { instancia, desde: input.desde, hasta: input.hasta, contiene: input.buscar, pagina, limite, orden: input.orden ?? 'asc' },
+  );
+
+  const advertencias: string[] = [];
+  if (r.ambiguo) {
+    advertencias.push(
+      `El nombre "${input.nombre}" coincide con ${r.candidatos.length} chats distintos. No se devolvio ningun hilo para no mezclar personas: repite con telefono o remoteJid de uno de los candidatos.`,
+    );
+  } else if (r.resuelto.remoteJids.length === 0 && r.resuelto.telefonos.length === 0) {
+    advertencias.push('Ningun chat coincide con la clave pedida. No se adivino por nombre parecido ni por telefono parecido.');
+  }
+  for (const lid of r.resuelto.lidsSinTelefonoResuelto) {
+    advertencias.push(
+      `El ${lid} NO tiene telefono resuelto (no esta en lid_telefono). El hilo se lee por remote_jid y solo trae lo que llego bajo ese lid; si el mismo contacto escribio por su numero, esos mensajes no se pueden unir hasta que un mensaje futuro traiga el par.`,
+    );
+  }
+  if (!r.ambiguo && r.total === 0 && (r.resuelto.remoteJids.length > 0 || r.resuelto.telefonos.length > 0)) {
+    advertencias.push('El chat se resolvio pero no hay mensajes guardados en el rango o con ese texto. La captura total corre desde el despliegue de 2026-12-21 mas el backfill de 30 dias: lo anterior puede no estar.');
+  }
+  const paginas = Math.max(1, Math.ceil(r.total / limite));
+  return {
+    modo: 'hilo' as const,
+    ...r,
+    desde: input.desde ?? null,
+    hasta: input.hasta ?? null,
+    pagina,
+    limite,
+    paginas,
+    siguientePagina: pagina < paginas ? pagina + 1 : null,
+    orden: input.orden ?? 'asc',
+    advertencias,
   };
 }
 

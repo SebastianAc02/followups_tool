@@ -5,6 +5,7 @@
 import { requireSession } from '../../lib/session';
 import { embudoPipeline, listarOwnersEmpresa, listarCampanas } from '../../db/repository';
 import { construirEmbudo } from '../../core/embudo';
+import { hoy } from '../../lib/reloj';
 import { FunnelCanvas } from './FunnelCanvas';
 import { EmbudoFiltros } from './EmbudoFiltros';
 
@@ -13,7 +14,7 @@ export async function EmbudoPanel({ searchParams }: { searchParams?: { owner?: s
   const owner = searchParams?.owner;
   const idCampana = searchParams?.campana;
 
-  const conteos = embudoPipeline(usuario.idOrganizacion, { owner, idCampana });
+  const conteos = embudoPipeline(usuario.idOrganizacion, { owner, idCampana, hoy: hoy() });
   const embudo = construirEmbudo(conteos);
 
   const owners = listarOwnersEmpresa(usuario.idOrganizacion);

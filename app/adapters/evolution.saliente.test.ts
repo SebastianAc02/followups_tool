@@ -63,11 +63,25 @@ test('descarta acuses de lectura y otros eventos que no son messages.upsert', ()
   assert.equal(parsearMensajeSaliente(null), null);
 });
 
-// v1 solo texto, igual que el entrante: un audio o una imagen que sale no se guarda como copy
-// vacio. Se prefiere no tener la fila a tener una que diga que se mando un mensaje en blanco.
-test('descarta lo que sale sin texto (audio, imagen, sticker)', () => {
-  const audio = { ...salienteReal, data: { ...salienteReal.data, message: { audioMessage: { url: 'x' } }, messageType: 'audioMessage' } };
-  assert.equal(parsearMensajeSaliente(audio), null);
+// Captura total (2026-12-21): un audio o una imagen que sale tambien se guarda, con su tipo.
+test('lo que sale sin texto (audio) se parsea con tipo y texto null', () => {
+  const audio = { ...salienteReal, data: { ...salienteReal.data, message: { audioMessage: { url: 'x', seconds: 9 } }, messageType: 'audioMessage' } };
+  const m = parsearMensajeSaliente(audio);
+  assert.equal(m?.tipo, 'audioMessage');
+  assert.equal(m?.texto, null);
+});
+
+test('SEND_MESSAGE (event send.message) entra como saliente', () => {
+  const s = { ...salienteReal, event: 'send.message' };
+  assert.equal(parsearMensajeSaliente(s)?.mensajeId, salienteReal.data.key.id);
+});
+
+test('un saliente a un @lid con remoteJidAlt trae el telefono del destinatario', () => {
+  const s = {
+    ...salienteReal,
+    data: { ...salienteReal.data, key: { ...salienteReal.data.key, remoteJid: '100000000000009@lid', remoteJidAlt: '573000000009@s.whatsapp.net' } },
+  };
+  assert.equal(parsearMensajeSaliente(s)?.telefono, '573000000009');
 });
 
 test('toma el texto de un extendedTextMessage (reply citado o con link preview)', () => {

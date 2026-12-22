@@ -13,10 +13,31 @@ import type { OrigenFin } from './reinscripcion';
 
 // Evento de dominio que cruza del adaptador (parsea el payload de Evolution) al core.
 // El core no sabe nada de 'messages.upsert' ni de remoteJid: recibe esto ya limpio.
-export type MensajeEntrante = {
+// Campos comunes de captura total (2026-12-21). Opcionales a proposito: los llena el parser
+// de Evolution siempre, pero los tests del core y cualquier caller viejo siguen compilando
+// sin ellos.
+export type DatosCaptura = {
+  remoteJid?: string; // JID crudo del hilo: '...@s.whatsapp.net' | '...@lid' | '...@g.us'
+  lid?: string | null; // el '@lid' del hilo, si lo es (aunque el telefono ya se haya resuelto)
+  tipo?: string; // messageType de Baileys: 'conversation', 'audioMessage', ...
+  esGrupo?: boolean;
+  participante?: string | null; // remitente real dentro de un grupo
+  pushName?: string | null;
+  metadatos?: Record<string, unknown> | null; // caption, mimetype, segundos, nombre de archivo...
+  // false en reacciones, protocolo de WhatsApp y claves de cifrado: se guardan pero NO cuentan
+  // como "el ISP contesto" ni cortan cadencias.
+  esContenido?: boolean;
+  // De donde salio el telefono de un @lid: 'remoteJidAlt' | 'senderPn' | null si no se pudo.
+  fuenteTelefono?: string | null;
+};
+
+// Evento de dominio que cruza del adaptador (parsea el payload de Evolution) al core.
+// El core no sabe nada de 'messages.upsert' ni de remoteJid: recibe esto ya limpio.
+export type MensajeEntrante = DatosCaptura & {
   referenciaProveedor: string; // instancia/linea por la que entro (data.instance)
-  telefono: string; // solo digitos, del remoteJid sin @s.whatsapp.net
-  texto: string; // el cuerpo del mensaje
+  // solo digitos. null cuando es un grupo o un @lid que no se pudo traducir a telefono.
+  telefono: string | null;
+  texto: string | null; // el cuerpo o caption; null en audio/sticker/etc.
   mensajeId: string; // key.id de Evolution -- correlator de idempotencia
   fecha: string; // ISO
 };
@@ -26,10 +47,10 @@ export type MensajeEntrante = {
 // dejaria esa inversion sin decir en ninguna parte. La direccion no es un campo de este tipo
 // porque el tipo YA es la direccion: quien recibe un MensajeSaliente no tiene que chequear
 // nada para saber quien lo escribio.
-export type MensajeSaliente = {
+export type MensajeSaliente = DatosCaptura & {
   referenciaProveedor: string; // instancia/linea por la que salio
-  telefono: string; // solo digitos, del DESTINATARIO
-  texto: string; // el cuerpo del mensaje, tal cual salio
+  telefono: string | null; // solo digitos, del DESTINATARIO. null en grupos y @lid sin traducir
+  texto: string | null; // el cuerpo del mensaje, tal cual salio
   mensajeId: string; // key.id de Evolution -- correlator de idempotencia
   fecha: string; // ISO
 };
@@ -58,7 +79,7 @@ export type RespuestaEntranteDeps = {
   registrarEntrante: (mensaje: MensajeEntrante, match: ContactoMatch | null) => 'insertado' | 'duplicado';
   // Match por ULTIMOS 10 DIGITOS (decision A, 2026-07-09). null si el numero no
   // corresponde a ningun contacto conocido (numero desconocido que escribio).
-  matchearContacto: (telefono: string) => ContactoMatch | null;
+  matchearContacto: (telefono: string | null) => ContactoMatch | null;
   // Inscripciones activas de la empresa. Puede haber mas de una (aunque el indice
   // ux_inscripcion_activa deja una activa por empresa, se modela lista por robustez).
   inscripcionesActivas: (idEmpresa: string) => InscripcionActiva[];
@@ -85,8 +106,9 @@ export function normalizarTelefono(t: string): string {
 // 10): devuelve el primero -- caso de borde aceptable en v1, se afina con dato real.
 export function resolverPorUltimos10(
   candidatos: (ContactoMatch & { telefono: string | null })[],
-  telefono: string,
+  telefono: string | null,
 ): ContactoMatch | null {
+  if (!telefono) return null;
   const objetivo = normalizarTelefono(telefono).slice(-10);
   if (objetivo.length < 10) return null;
   for (const c of candidatos) {
@@ -115,6 +137,10 @@ export async function procesarRespuestaEntrante(
   // que pertenezca una cadencia que cortar, ni contacto para el toque.
   if (!match) return;
 
+  // Captura total (2026-12-21): ahora se guardan reacciones, mensajes de protocolo y claves de
+  // cifrado. Ninguno es "el ISP contesto": no cortan cadencia ni dejan toque.
+  if (mensaje.esContenido === false) return;
+
   const activas = deps.inscripcionesActivas(match.idEmpresa);
   for (const activa of activas) {
     // Corte local siempre, incondicional: es lo minimo que garantiza que el motor
@@ -134,5 +160,6 @@ export async function procesarRespuestaEntrante(
     }
   }
 
-  deps.registrarToqueEntrante(match, mensaje.texto, mensaje.fecha);
+  // Un audio o una imagen sin caption igual es una respuesta: el toque lleva el tipo.
+  deps.registrarToqueEntrante(match, mensaje.texto ?? `[${mensaje.tipo ?? 'mensaje'}]`, mensaje.fecha);
 }

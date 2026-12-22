@@ -34,6 +34,7 @@ import {
   marcarAliadoTool,
   marcarGrupoTool,
   marcarDescarteTool,
+  desenlazarNotionTool,
   marcarCanalTool,
   marcarTareaBloqueanteTool,
   marcarEstadoClienteTool,
@@ -56,6 +57,7 @@ import {
   cambiosDesdeTool,
   actividadTool,
   aperturasWhatsappTool,
+  chatWhatsappTool,
   enviosProgramadosTool,
   programarEnviosTool,
   colaTool,
@@ -113,6 +115,7 @@ export const TOOLS_LECTURA = [
   'aperturas_whatsapp',
   'buscar_empresa',
   'cambios_desde',
+  'chat_whatsapp',
   'clientes',
   'cobertura_geografica',
   'cola',
@@ -150,6 +153,7 @@ export const TOOLS_ESCRITURA = [
   'lanzar_campana',
   'marcar_aliado',
   'marcar_canal',
+  'desenlazar_notion',
   'marcar_descarte',
   'marcar_estado_cliente',
   'marcar_fuente_lead',
@@ -756,6 +760,28 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
   );
 
   server.registerTool(
+    'desenlazar_notion',
+    {
+      description:
+        'Suelta el notion_page_id de una cuenta (lo pone en NULL) cuando su ficha de Notion ya no existe. ' +
+        'Un page id colgando mantiene la cuenta en el pipeline aunque nadie la trabaje. NO borra la empresa, ' +
+        'NO toca el descarte ni la etapa y NO escribe Notion. El page id viejo queda en auditoria_campo y en ' +
+        'sync_cambios con el motivo y quien. Falla si la cuenta no tiene notion_page_id. Devuelve la empresa ' +
+        'releida (idEmpresa, nombre, notionPageId, estadoNotion, motivoDescarte) y notionPageIdAnterior. ' +
+        'Envuelve desenlazarNotion() del dominio.',
+      inputSchema: {
+        idEmpresa: z.string().min(1).describe('empresa.id_empresa'),
+        motivo: z.string().trim().min(1).describe('Por que se suelta, en prosa: "ficha borrada en Notion el 24-nov". OBLIGATORIO'),
+        quien: z.string().trim().min(1).describe('Quien lo pidio, con nombre. OBLIGATORIO'),
+      },
+    },
+    async (input) => {
+      const r = desenlazarNotionTool(input, idOrganizacion);
+      return { content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
     'marcar_canal',
     {
       description:
@@ -979,8 +1005,14 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
         'una cadencia: hasta ahora el único camino que creaba contactos era el campo kdm de registrar_toque, que solo ' +
         'acepta nombre y teléfono. Sin un contacto con email, la inscripción nace bloqueada y lanzar_campana responde ' +
         '"empresas sin destinatario utilizable". ' +
+        'QUÉ EXIGE: email o teléfono (o los dos). Si no trae ninguno de los dos, se acepta SOLO con nombre Y apellido ' +
+        '(el caso de representantes legales y suplentes sacados del RUES/DIAN, conocidos por nombre y cédula pero sin ' +
+        'número); sin email, sin teléfono y sin nombre completo se rechaza. Un contacto así no recibe cadencia hasta ' +
+        'que se le ponga email con actualizar_contacto. ' +
         'ANTIDUPE: antes de insertar busca en esa empresa por email (exacto, sin distinguir mayúsculas) y por teléfono ' +
-        '(últimos 10 dígitos, así +57/57/guiones no engañan). Si encuentra, NO crea: devuelve el existente con su ' +
+        '(últimos 10 dígitos, así +57/57/guiones no engañan). Cuando no trae email ni teléfono, busca por nombre ' +
+        'completo (nombre + apellido sin tildes, sin mayúsculas y sin importar el orden de las palabras, porque el RUES ' +
+        'escribe a veces APELLIDOS NOMBRES). Si encuentra, NO crea: devuelve el existente con su ' +
         'idContacto para que le completes lo que le falta con actualizar_contacto. forzar:true lo salta, solo cuando ' +
         'de verdad son dos personas. ' +
         'es_principal ES EXCLUSIVO por empresa (índice único uq_contacto_principal en la base): si marcas esPrincipal ' +
@@ -991,8 +1023,12 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
         'quién sería hoy y por qué, y una advertencia explícita si no es el que acabas de crear.',
       inputSchema: {
         idEmpresa: z.string().min(1).describe('empresa.id_empresa. Tiene que existir y ser de esta organización, o falla'),
-        nombre: z.string().min(1).optional().describe('Nombre de pila. Sin él, el copy con [nombre] sale con el hueco vacío'),
-        apellido: z.string().min(1).optional(),
+        nombre: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Nombre de pila. Sin él, el copy con [nombre] sale con el hueco vacío. Obligatorio, junto con apellido, si no viene email ni teléfono'),
+        apellido: z.string().min(1).optional().describe('Obligatorio, junto con nombre, si no viene email ni teléfono'),
         cargo: z
           .string()
           .min(1)
@@ -1016,7 +1052,10 @@ function registrarWriteTools(server: McpServer, idOrganizacion: number, sesion?:
         estadoEmailFecha: z.string().min(1).optional().describe('YYYY-MM-DD del hecho (el dia del rebote). Default hoy'),
         estadoEmailFuente: z.string().min(1).optional().describe('De donde salio: mailsuite, gmail, operador. OBLIGATORIA con estadoEmail'),
         fuente: z.string().min(1).optional().describe("De dónde salió el dato. Default 'mcp'"),
-        forzar: z.boolean().optional().describe('Crea aunque ya haya un contacto con ese email o teléfono en la empresa'),
+        forzar: z
+          .boolean()
+          .optional()
+          .describe('Crea aunque ya haya un contacto con ese email o teléfono (o, sin ninguno de los dos, con ese nombre completo) en la empresa'),
       },
     },
     async (input) => {
@@ -1807,7 +1846,10 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
       description:
         'Cuantas cuentas hay en cada etapa del pipeline, con sus usuarios. Devuelve tambien ' +
         'sinEtapa: cuentas que existen en la base pero no estan en el embudo (estado_notion null), ' +
-        'que NO aparecen en `pipeline`. Empieza por aca al cuadrar contra Notion.',
+        'que NO aparecen en `pipeline`. Empieza por aca al cuadrar contra Notion. ' +
+        'Los leads con descarte VIGENTE (motivo_descarte escrito; la congelada solo hasta su fechaRetorno) ' +
+        'NO se cuentan en lead, salvo ya_es_cliente, que nunca se oculta. En las demas etapas el descarte no ' +
+        'saca a nadie: un on_hold descartado sigue contando.',
       inputSchema: {
         idOrganizacion: z.number().int().positive().optional().describe('Default: 1 (Onepay)'),
         owner: z.string().optional().describe('Filtra a la cartera de una persona, tal como se escribe en el pipeline'),
@@ -2113,6 +2155,44 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
     },
   );
 
+  // Hilo de WhatsApp sin cuenta: telefono, remote_jid o nombre, o buscar una palabra.
+  server.registerTool(
+    'chat_whatsapp',
+    {
+      description:
+        'Lee un chat de WhatsApp sin exigir empresa. SOLO lo puede usar el usuario del operador; a cualquier otro se le niega. Sirve para alguien sin ' +
+        'cuenta, un grupo o un @lid sin telefono resuelto. DOS FORMAS. (1) Hilo: pasa UNA clave: telefono ' +
+        '(digitos, con o sin indicativo), remoteJid (573001112233@s.whatsapp.net, 123@lid o 120363...@g.us) o ' +
+        'nombre (busca en el pushName del contacto; si coincide con mas de un chat devuelve candidatos y NO ' +
+        'un hilo mezclado). Devuelve mensajes en orden cronologico con direccion (entrante/saliente), ' +
+        'fechaBogota (hora de Colombia) y fechaUtc, tipo, texto o caption, participante en grupos, y ' +
+        'editado/eliminado con textoOriginal, editadoEn y eliminadoEn (un borrado no borra el contenido). ' +
+        'Paginado: pagina y limite (default 100, max 500); total y siguientePagina dicen si falta. Un telefono ' +
+        'y su @lid se unen por la tabla lid_telefono; si el lid no tiene telefono resuelto lo dice en ' +
+        'advertencias en vez de devolver vacio. (2) Busqueda: pasa SOLO buscar (palabra o frase, ej. "50.000" ' +
+        'o "pagos") y devuelve los CHATS donde aparece, con conteo, ultima coincidencia y hasta 3 fragmentos; ' +
+        'con buscar MAS una clave filtra ese hilo a los mensajes que lo contienen. Instancia por defecto: ' +
+        'wa-573105182997 (la linea del operador). Solo lectura. Los grupos se leen por remoteJid: su nombre ' +
+        'no se guarda y el pushName de un grupo es el de quien escribio.',
+      inputSchema: {
+        telefono: z.string().min(1).optional().describe('Digitos del telefono, con o sin indicativo (51958951259)'),
+        remoteJid: z.string().min(1).optional().describe('JID crudo: ...@s.whatsapp.net, ...@lid o ...@g.us'),
+        nombre: z.string().min(1).optional().describe('Texto dentro del pushName del contacto (ej. "Jorge Mikrowisp"). No sirve para grupos'),
+        buscar: z.string().min(1).optional().describe('Palabra o frase dentro de los mensajes. Sola = chats donde aparece; con una clave = filtra ese hilo'),
+        instancia: z.string().min(1).optional().describe('Default wa-573105182997'),
+        desde: z.string().min(1).optional().describe('YYYY-MM-DD hora Bogota, incluido'),
+        hasta: z.string().min(1).optional().describe('YYYY-MM-DD hora Bogota, incluido'),
+        pagina: z.coerce.number().int().positive().optional().describe('Default 1'),
+        limite: z.coerce.number().int().positive().optional().describe('Mensajes por pagina. Default 100, max 500'),
+        orden: z.enum(['asc', 'desc']).optional().describe('asc (default): pagina 1 = lo mas viejo. desc: pagina 1 = lo mas reciente. Dentro de la pagina siempre cronologico'),
+      },
+    },
+    async (args) => {
+      const resultado = chatWhatsappTool(args, { idUsuario: opts.idUsuario });
+      return { content: [{ type: 'text', text: JSON.stringify(resultado, null, 2) }] };
+    },
+  );
+
   // El copy con el que se abre una cuenta, y si esa cuenta contesto. Es el mensaje que se
   // redacta ANTES y se compara entre cuentas; el resto del hilo es reaccion. Ninguna otra tool
   // devuelve el texto de un WhatsApp: `actividad` da el toque, no lo que se escribio.
@@ -2331,7 +2411,10 @@ export function crearMcpServer(opts: { escritura?: boolean; idOrganizacion?: num
     {
       description:
         'Lista de deals del pipeline con sus cifras: etapa, deal size (usuarios), probabilidad de cierre, ' +
-        'plan, %digital y revenue estimado. Mismo dato que expone GET /api/panel/pipeline.',
+        'plan, %digital y revenue estimado. Los leads con descarte VIGENTE no aparecen (motivo_descarte ' +
+        'escrito; la congelada solo hasta su fechaRetorno), salvo ya_es_cliente, que nunca se oculta: es la ' +
+        'misma lista que muestra la pantalla de Pipeline. En las demas etapas el descarte no saca a nadie. ' +
+        'GET /api/panel/pipeline y deal_historia SI siguen trayendo los leads descartados.',
       inputSchema: {
         idOrganizacion: z.number().int().positive().optional().describe('Default: 1 (Onepay)'),
       },
